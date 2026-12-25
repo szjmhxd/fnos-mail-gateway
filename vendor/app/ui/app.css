@@ -817,6 +817,13 @@ select.field {
 .key-reveal code { display: block; font: 600 var(--text-subhead) / 1.5 var(--font-mono); word-break: break-all; margin-top: 4px; user-select: all; }
 .key-reveal .btn { margin-top: var(--space-2); }
 
+/* 会话卡片：专属密钥行 */
+.sess-key { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; margin-top: var(--space-3); padding: var(--space-2) var(--space-3); background: var(--fill-2); border-radius: var(--radius-md); }
+.sess-key-label { font-size: var(--text-caption-1); line-height: 16px; color: var(--label-2); flex: 0 0 auto; }
+.sess-key-value { flex: 1 1 180px; min-width: 0; font: 600 var(--text-subhead) / 1.5 var(--font-mono); color: var(--label); word-break: break-all; user-select: all; }
+.sess-key .btn { flex: 0 0 auto; }
+.sess-key-hint { margin-top: var(--space-3); font-size: var(--text-footnote); line-height: 18px; color: var(--label-2); overflow-wrap: anywhere; }
+
 /* 小按钮 */
 .btn--small { min-height: 36px; min-width: 36px; padding: 0 var(--space-3); font-size: var(--text-subhead); border-radius: var(--radius-pill); }
 

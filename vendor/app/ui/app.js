@@ -12,12 +12,13 @@
 
   var REFRESH_MS = 20000;
 
-  var TITLES = { overview: '概览', accounts: '账号', logs: '记录', api: '接入', settings: '设置' };
-  var SUBS = { overview: '今日发送与账号状态', accounts: '邮箱授权码池', logs: '发送历史', api: '发信 API 与调用密钥', settings: '端口、均衡与重试' };
-  var TABS = ['overview', 'accounts', 'logs', 'api', 'settings'];
+  var TITLES = { overview: '概览', sessions: '会话', accounts: '账号', logs: '记录', api: '接入', settings: '设置' };
+  var SUBS = { overview: '今日发送与账号状态', sessions: '接入方与专属发信密钥', accounts: '邮箱授权码池', logs: '发送历史', api: '发信 API 与临时高权限 Key', settings: '端口、均衡与重试' };
+  var TABS = ['overview', 'sessions', 'accounts', 'logs', 'api', 'settings'];
 
   var ICONS = {
     overview: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20V11"/><path d="M10 20V4"/><path d="M16 20v-6"/><path d="M22 20H2"/></svg>',
+    sessions: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="M10.8 12.2 20 3"/><path d="M16 7l2.5 2.5"/><path d="M13 10l2 2"/></svg>',
     accounts: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M3.6 7.6 12 13l8.4-5.4"/></svg>',
     logs: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 6h12"/><path d="M8 12h12"/><path d="M8 18h12"/><circle cx="4" cy="6" r="0.6" fill="currentColor"/><circle cx="4" cy="12" r="0.6" fill="currentColor"/><circle cx="4" cy="18" r="0.6" fill="currentColor"/></svg>',
     api: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 8l-4 4 4 4"/><path d="M16 8l4 4-4 4"/><path d="M13.5 5l-3 14"/></svg>',
@@ -56,6 +57,7 @@
     errors: {},
     logStatus: '',
     logAccount: '',
+    logSession: '',
     logLimit: 100,
     toastTimer: null,
     sheetClose: null,
@@ -291,11 +293,17 @@
     var job;
     if (tab === 'overview') {
       job = api('overview').then(function (d) { state.data.overview = d; });
+    } else if (tab === 'sessions') {
+      job = api('sessions').then(function (d) { state.data.sessions = d.sessions || []; });
     } else if (tab === 'accounts') {
       job = api('overview').then(function (d) { state.data.overview = d; });
     } else if (tab === 'logs') {
-      job = api('logs?limit=' + state.logLimit + '&status=' + encodeURIComponent(state.logStatus) + '&account=' + encodeURIComponent(state.logAccount))
-        .then(function (d) { state.data.logs = d.logs || []; });
+      job = Promise.all([
+        api('logs?limit=' + state.logLimit + '&status=' + encodeURIComponent(state.logStatus) + '&account=' + encodeURIComponent(state.logAccount) + '&session=' + encodeURIComponent(state.logSession))
+          .then(function (d) { state.data.logs = d.logs || []; }),
+        api('overview').then(function (d) { state.data.overview = d; }),
+        api('sessions').then(function (d) { state.data.sessions = d.sessions || []; })
+      ]);
     } else if (tab === 'api') {
       job = Promise.all([
         api('overview').then(function (d) { state.data.overview = d; }),
@@ -334,6 +342,7 @@
       return;
     }
     if (state.tab === 'overview') return renderOverview(view);
+    if (state.tab === 'sessions') return renderSessions(view);
     if (state.tab === 'accounts') return renderAccounts(view);
     if (state.tab === 'logs') return renderLogs(view);
     if (state.tab === 'api') return renderApi(view);
@@ -359,7 +368,7 @@
   }
 
   function logRow(rec) {
-    var sub = fmtTime(rec.ts) + ' · ' + maskAddr(rec.from || '—') + ' → ' + addrListText(rec.to);
+    var sub = fmtTime(rec.ts) + ' · ' + maskAddr(rec.from || '—') + ' → ' + addrListText(rec.to) + (rec.session ? ' · 会话 ' + (rec.session.display_name || rec.session.name || '') : '');
     var right = el('div', { class: 'row-end' },
       logBadge(rec),
       el('span', { class: 't-caption-1 t-secondary', text: rec.ok ? ('耗时 ' + rec.duration_ms + ' ms') : (rec.duration_ms + ' ms') }));
@@ -552,7 +561,9 @@
     return el('div', { class: 'acct-card' }, body);
   }
 
-  function armAction(btn, key, idleLabel, onConfirm) {
+  function armAction(btn, key, idleLabel, onConfirm, confirmLabel, idleIcon) {
+    confirmLabel = confirmLabel || '确认删除';
+    idleIcon = idleIcon || 'trash';
     if (state.armKey === key) {
       state.armKey = '';
       if (state.armTimer) { clearTimeout(state.armTimer); state.armTimer = null; }
@@ -562,18 +573,153 @@
     }
     state.armKey = key;
     if (state.armTimer) clearTimeout(state.armTimer);
-    var old = btn.querySelector('.arm-label') ? btn.querySelector('.arm-label').textContent : idleLabel;
     btn.innerHTML = '';
     btn.appendChild(icon('alert'));
-    btn.appendChild(el('span', { class: 'arm-label', text: '确认删除' }));
+    btn.appendChild(el('span', { class: 'arm-label', text: confirmLabel }));
     btn.style.color = 'var(--bad-text)';
     state.armTimer = setTimeout(function () {
       state.armKey = '';
       btn.innerHTML = '';
-      btn.appendChild(icon('trash'));
-      btn.appendChild(el('span', { text: old }));
+      btn.appendChild(icon(idleIcon));
+      btn.appendChild(el('span', { text: idleLabel }));
       btn.style.color = '';
     }, 3500);
+  }
+
+  // ----- 会话（接入方：每个会话一个专属 mgw_ 发信密钥） -----
+  function renderSessions(view) {
+    clear(view);
+    var list = state.data.sessions;
+    if (!list) {
+      view.appendChild(el('div', { class: 'skeleton skeleton--card' }));
+      return;
+    }
+    view.appendChild(sectionHead('会话（' + list.length + '）',
+      el('button', { class: 'btn btn--prominent btn--small', type: 'button', onclick: function () { openSessionSheet(null); } }, icon('plus'), '新建会话')));
+    view.appendChild(el('div', { class: 'card' },
+      el('p', { class: 't-subhead', style: { margin: '0 0 6px' }, text: '每个会话代表一个接入方（如 BetterGI、Epic 领取）。会话有专属的 mgw_ 发信密钥：调用 /api/v1/send 时放在 X-API-Key 请求头里，统计和发送记录都按会话归属。' }),
+      el('p', { class: 't-footnote t-secondary', style: { margin: '0' }, text: '同一会话里的多个脚本或定时任务共用一个密钥；停用会话等同于停用它的密钥，轮换后旧密钥立即失效。' })));
+
+    if (!list.length) {
+      view.appendChild(emptyBlock('sessions', '还没有会话', '新建第一个会话（例如 bettergi、epic-claimer），把专属密钥填到 Webhook Hub 的「邮件网关」通知渠道或自己的脚本里。',
+        el('button', { class: 'btn btn--prominent', type: 'button', onclick: function () { openSessionSheet(null); } }, icon('plus'), '新建第一个会话')));
+      return;
+    }
+    list.forEach(function (s) { view.appendChild(sessionCard(s)); });
+  }
+
+  function sessionCard(s) {
+    var st = s.stats || {};
+    var total = (st.ok || 0) + (st.failed || 0);
+    var label = s.display_name || s.name;
+    var initial = String(label || '?').trim().charAt(0).toUpperCase();
+    var head = el('div', { class: 'acct-head' },
+      el('span', { class: 'acct-avatar', 'aria-hidden': 'true', text: initial }),
+      el('div', { class: 'acct-main' },
+        el('div', { class: 'acct-name' },
+          el('span', { text: label }),
+          s.enabled ? badge('ok', '启用中', 'checkCircle') : badge('muted', '已停用', 'minus'),
+          el('span', { class: 'inline-code', text: s.name })),
+        el('div', { class: 'acct-meta', text: '创建于 ' + fmtTime(s.created_at) + (s.remark ? ' · ' + s.remark : '') })));
+
+    var body = [head];
+    if (s.key_available) {
+      var copyBtn = el('button', { class: 'btn btn--tinted btn--small', type: 'button', 'aria-label': '复制会话 ' + label + ' 的密钥' }, icon('copy'), '复制密钥');
+      copyBtn.addEventListener('click', function () { copyText(s.key, copyBtn); });
+      body.push(el('div', { class: 'sess-key' },
+        el('span', { class: 'sess-key-label', text: '专属密钥' }),
+        el('code', { class: 'sess-key-value', text: s.key }),
+        copyBtn));
+    } else {
+      body.push(el('div', { class: 'sess-key-hint', text: '专属密钥 ' + (s.key_prefix || '（未知前缀）') + ' · 旧密钥只存过哈希，无法再次查看明文；点「轮换密钥」生成可复制的新密钥（旧密钥随即失效）。' }));
+    }
+
+    body.push(el('div', { class: 'acct-stats' },
+      el('span', null, '今日 ', el('strong', { text: String(st.today_ok || 0) }), ' 成功 / ', el('strong', { text: String(st.today_failed || 0) }), ' 失败'),
+      el('span', null, '累计成功 ', el('strong', { text: String(st.ok || 0) })),
+      el('span', null, '失败 ', el('strong', { text: String(st.failed || 0) })),
+      el('span', null, '成功率 ', el('strong', { text: pct(st.ok || 0, total) })),
+      el('span', null, '最近使用 ', el('strong', { text: whenText(st.last_used_at) }))));
+
+    var logsBtn = el('button', { class: 'btn btn--plain btn--small', type: 'button', onclick: function () { state.logSession = s.id; state.logLimit = 100; switchTab('logs'); } }, icon('logs'), '查看记录');
+    var editBtn = el('button', { class: 'btn btn--plain btn--small', type: 'button', onclick: function () { openSessionSheet(s); } }, icon('edit'), '编辑');
+    var rotateBtn = el('button', { class: 'btn btn--tinted btn--small', type: 'button', 'aria-label': '轮换会话 ' + label + ' 的密钥' }, icon('refresh'), '轮换密钥');
+    rotateBtn.addEventListener('click', function () {
+      armAction(rotateBtn, 'session-rotate:' + s.id, '轮换密钥', function () {
+        api('sessions/' + encodeURIComponent(s.id) + '/rotate', { method: 'POST' }).then(function () {
+          toast('已轮换「' + label + '」的密钥，旧密钥已失效', 'ok');
+          loadTab('sessions', false, true);
+        }, function (err) { toast(err.message, 'bad'); });
+      }, '确认轮换', 'refresh');
+    });
+    var delBtn = el('button', { class: 'btn btn--danger btn--small', type: 'button', 'aria-label': '删除会话 ' + label }, icon('trash'), '删除');
+    delBtn.addEventListener('click', function () {
+      armAction(delBtn, 'session:' + s.id, '删除', function () {
+        api('sessions/' + encodeURIComponent(s.id), { method: 'DELETE' }).then(function () {
+          toast('已删除会话「' + label + '」', 'ok');
+          loadTab('sessions', false, true);
+        }, function (err) { toast(err.message, 'bad'); });
+      });
+    });
+    var toggle = el('button', {
+      class: 'switch', type: 'button', role: 'switch', 'aria-checked': s.enabled ? 'true' : 'false', 'aria-label': (s.enabled ? '停用' : '启用') + '会话 ' + label,
+      onclick: function () {
+        var next = !s.enabled;
+        api('sessions/' + encodeURIComponent(s.id) + '/toggle', { method: 'POST', body: { enabled: next } }).then(function () {
+          toast(next ? '已启用会话「' + label + '」' : '已停用会话「' + label + '」', 'ok');
+          loadTab('sessions', false, true);
+        }, function (err) { toast(err.message, 'bad'); });
+      }
+    });
+    body.push(el('div', { class: 'acct-actions' }, logsBtn, editBtn, rotateBtn, el('span', { style: { flex: '1 1 auto' } }), toggle, delBtn));
+    return el('div', { class: 'acct-card' }, body);
+  }
+
+  function openSessionSheet(sess) {
+    var editing = !!sess;
+    var nameIn = inputEl('ss-name', { value: editing ? sess.name : '', placeholder: '如：bettergi', maxlength: '40' });
+    var displayIn = inputEl('ss-display', { value: editing ? sess.display_name : '', placeholder: '如：BetterGI（可选，留空同标识）', maxlength: '60' });
+    var remarkIn = inputEl('ss-remark', { value: editing ? sess.remark : '', placeholder: '可选', maxlength: '200' });
+    var enabledSw = el('button', { class: 'switch', type: 'button', role: 'switch', 'aria-checked': editing ? (sess.enabled ? 'true' : 'false') : 'true', 'aria-label': '启用该会话' });
+    enabledSw.addEventListener('click', function () {
+      enabledSw.setAttribute('aria-checked', enabledSw.getAttribute('aria-checked') === 'true' ? 'false' : 'true');
+    });
+    var errBox = el('div', { class: 'field-error', role: 'alert' });
+    var saveBtn = el('button', { class: 'btn btn--prominent', type: 'button' }, editing ? '保存' : '新建会话');
+    var body = [
+      fieldGroup('会话标识', nameIn, '字母、数字、中划线或下划线，1~40 个字符；调用方的密钥按会话归属统计，标识也用于筛选记录'),
+      fieldGroup('显示名称', displayIn, '给人看的名字，如 BetterGI、ClawHunt VM 心跳'),
+      fieldGroup('备注', remarkIn, '可选，如用途或负责人'),
+      el('div', { class: 'form-static', style: { padding: '12px 0 0' } },
+        el('div', { class: 'static-label' }, el('span', { text: '启用该会话' }), el('small', { text: editing ? '停用后它的专属密钥立即失效' : '新建后立即生成一个专属 mgw_ 密钥' })),
+        enabledSw),
+      errBox
+    ];
+    saveBtn.addEventListener('click', function () {
+      errBox.textContent = '';
+      var payload = {
+        name: nameIn.value.trim(),
+        display_name: displayIn.value.trim(),
+        remark: remarkIn.value.trim(),
+        enabled: enabledSw.getAttribute('aria-checked') === 'true'
+      };
+      if (!payload.name) { errBox.textContent = '请填写会话标识'; return; }
+      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/.test(payload.name)) { errBox.textContent = '会话标识只能由字母、数字、中划线和下划线组成（1~40 个字符，字母或数字开头）'; return; }
+      saveBtn.disabled = true;
+      var req = editing
+        ? api('sessions/' + encodeURIComponent(sess.id), { method: 'POST', body: payload })
+        : api('sessions', { method: 'POST', body: payload });
+      req.then(function (res) {
+        closeSheet();
+        toast(editing ? '已保存会话「' + (res.item.display_name || res.item.name) + '」' : '已新建会话「' + (res.item.display_name || res.item.name) + '」并生成专属密钥', 'ok');
+        state.data.sessions = null;
+        loadTab('sessions', false, true);
+      }, function (err) {
+        saveBtn.disabled = false;
+        errBox.textContent = err.message || '保存失败';
+      });
+    });
+    openSheet(editing ? '编辑会话' : '新建会话', body, [el('button', { class: 'btn btn--plain', type: 'button', onclick: closeSheet }, '取消'), saveBtn]);
   }
 
   // ----- 弹层 -----
@@ -763,6 +909,13 @@
     sel.addEventListener('change', function () { state.logAccount = sel.value; state.logLimit = 100; loadTab('logs', false, true); });
     view.appendChild(sel);
 
+    var sessions = state.data.sessions || [];
+    var sessSel = el('select', { class: 'field', id: 'log-session', 'aria-label': '按会话筛选', style: { marginBottom: '16px' } },
+      el('option', { value: '', text: '全部会话' }),
+      sessions.map(function (s) { return el('option', { value: s.id, text: '会话：' + (s.display_name || s.name), selected: state.logSession === s.id }); }));
+    sessSel.addEventListener('change', function () { state.logSession = sessSel.value; state.logLimit = 100; loadTab('logs', false, true); });
+    view.appendChild(sessSel);
+
     if (!logs) {
       view.appendChild(el('div', { class: 'skeleton skeleton--card' }));
       return;
@@ -812,7 +965,7 @@
       apiInfo.preview ? el('div', { class: 'field-hint', text: '当前是本地 --web 预览，不启动独立 API 端口；安装到飞牛后按「设置」里的开关与端口监听。' }) : null,
       !apiInfo.running && apiInfo.enabled && !apiInfo.preview ? el('div', { class: 'field-hint', text: '可在「设置」里换一个端口后保存，立即生效。' }) : null,
       !apiInfo.enabled && !apiInfo.preview ? el('div', { class: 'field-hint', text: '独立 API 端口当前关闭；可在「设置」里打开。' }) : null,
-      el('div', { class: 'field-hint', text: '鉴权：请求头 X-API-Key: <调用密钥>（或 Authorization: Bearer <调用密钥>）。管理界面本身不走这个端口。' }));
+      el('div', { class: 'field-hint', text: '鉴权：请求头 X-API-Key: <会话密钥>（在「会话」页复制；或 Authorization: Bearer <会话密钥>）。管理界面本身不走这个端口。' }));
     view.appendChild(endpoint);
 
     // 用法说明
@@ -827,14 +980,14 @@
     view.appendChild(el('div', { class: 't-footnote t-secondary', style: { margin: '-8px 0 16px' }, text: '示例请求（自动均衡）：' }));
     view.appendChild(codeBlock(
       'curl -X POST "' + base + '/api/v1/send" \\\n' +
-      '  -H "X-API-Key: mgw_你的调用密钥" \\\n' +
+      '  -H "X-API-Key: mgw_会话密钥" \\\n' +
       '  -H "Content-Type: application/json" \\\n' +
       '  -d \'{"to":"you@qq.com","subject":"服务器告警","text":"磁盘使用率 92%","html":"<p>磁盘使用率 <b>92%</b></p>"}\''
     ));
     view.appendChild(el('div', { class: 't-footnote t-secondary', style: { margin: '-8px 0 16px' }, text: '示例请求（指定从某个邮箱发出）：' }));
     view.appendChild(codeBlock(
       'curl -X POST "' + base + '/api/v1/send" \\\n' +
-      '  -H "X-API-Key: mgw_你的调用密钥" \\\n' +
+      '  -H "X-API-Key: mgw_会话密钥" \\\n' +
       '  -H "Content-Type: application/json" \\\n' +
       '  -d \'{"from":"' + (ov.accounts[0] ? ov.accounts[0].email : 'you@163.com') + '","to":["a@qq.com","b@qq.com"],"subject":"每日报告","text":"详见正文"}\''
     ));
@@ -866,41 +1019,13 @@
     ));
     view.appendChild(el('p', { class: 'form-hint' }, '常见错误码：400 参数错误 / account_not_found；401 unauthorized（密钥缺失或无效）；429 quota_exhausted（今日额度都用完）；502 send_failed（尝试的账号全部失败，响应里带 attempts 明细）；503 no_account / all_cooldown。'));
 
-    // 密钥
-    view.appendChild(sectionHead('调用密钥（' + ov.keys.length + '）',
-      el('button', { class: 'btn btn--prominent btn--small', type: 'button', onclick: openKeySheet }, icon('plus'), '新建密钥')));
-    if (!ov.keys.length) {
-      view.appendChild(emptyBlock('key', '还没有调用密钥', '新建一个密钥（形如 mgw_xxxx），脚本调用 /api/v1/send 时放在 X-API-Key 请求头里。',
-        el('button', { class: 'btn btn--prominent', type: 'button', onclick: openKeySheet }, icon('plus'), '新建密钥')));
-    } else {
-      var keyList = el('div', { class: 'list' });
-      ov.keys.forEach(function (k) {
-        var delBtn = el('button', { class: 'btn btn--danger btn--small', type: 'button', 'aria-label': '删除密钥 ' + k.name }, icon('trash'), '删除');
-        delBtn.addEventListener('click', function () {
-          api('keys/' + encodeURIComponent(k.id), { method: 'DELETE' }).then(function () {
-            toast('已删除密钥「' + k.name + '」', 'ok');
-            loadTab('api', false, true);
-          }, function (err) { toast(err.message, 'bad'); });
-        });
-        var sw = el('button', {
-          class: 'switch', type: 'button', role: 'switch', 'aria-checked': k.enabled ? 'true' : 'false', 'aria-label': (k.enabled ? '停用' : '启用') + '密钥 ' + k.name,
-          onclick: function () {
-            var next = !k.enabled;
-            api('keys/' + encodeURIComponent(k.id) + '/toggle', { method: 'POST', body: { enabled: next } }).then(function () {
-              toast(next ? '已启用密钥「' + k.name + '」' : '已停用密钥「' + k.name + '」', 'ok');
-              loadTab('api', false, true);
-            }, function (err) { toast(err.message, 'bad'); });
-          }
-        });
-        var main = el('div', { class: 'row-main' },
-          el('div', { class: 'row-title' }, k.name, ' ', el('span', { class: 'inline-code', text: k.prefix })),
-          el('div', { class: 'row-sub', text: '请求 ' + k.requests + ' · 成功 ' + k.ok + ' · 失败 ' + k.failed + ' · 最近使用 ' + whenText(k.last_used_at) }),
-          el('div', { class: 'row-sub', text: '创建于 ' + fmtTime(k.created_at) }));
-        keyList.appendChild(el('div', { class: 'result-row' }, main,
-          el('div', { class: 'row-end', style: { flexDirection: 'row', alignItems: 'center', gap: '8px' } }, sw, delBtn)));
-      });
-      view.appendChild(keyList);
-    }
+    // 会话（发信密钥按会话管理）
+    var sessions = ov.sessions || [];
+    view.appendChild(sectionHead('发信密钥按会话管理'));
+    view.appendChild(el('div', { class: 'card' },
+      el('p', { class: 't-subhead', style: { margin: '0 0 6px' }, text: '每个会话一个专属的 mgw_ 发信密钥，可在「会话」页新建、复制、轮换或停用；调用 /api/v1/send 时把会话密钥放在请求头 X-API-Key（或 Authorization: Bearer）。' }),
+      el('p', { class: 't-footnote t-secondary', style: { margin: '0 0 12px' }, text: sessions.length ? ('当前有 ' + sessions.length + ' 个会话：' + sessions.map(function (s) { return s.display_name || s.name; }).join('、')) : '当前还没有会话，先新建一个再复制密钥给调用方。' }),
+      el('button', { class: 'btn btn--tinted btn--small', type: 'button', onclick: function () { switchTab('sessions'); } }, icon('sessions'), '打开会话')));
 
     // 临时高权限 Key（给 Agent 用）
     renderAgentKeys(view, base);
@@ -1051,37 +1176,6 @@
     return el('li', null,
       el('span', { class: 'kv-key', text: key }),
       el('div', { class: 'kv-val' }, val, required ? el('small', { text: '必填' }) : null));
-  }
-
-  function openKeySheet() {
-    var nameIn = inputEl('k-name', { placeholder: '如：青龙通知 / Webhook Hub' });
-    var errBox = el('div', { class: 'field-error', role: 'alert' });
-    var createBtn = el('button', { class: 'btn btn--prominent', type: 'button' }, '创建密钥');
-    var body = [
-      fieldGroup('密钥名称', nameIn, '只是给人看的备注，方便区分用在哪个脚本/服务'),
-      errBox
-    ];
-    createBtn.addEventListener('click', function () {
-      errBox.textContent = '';
-      createBtn.disabled = true;
-      api('keys', { method: 'POST', body: { name: nameIn.value.trim() } }).then(function (res) {
-        loadTab('api', true, true);
-        // 替换成「只显示一次」的展示
-        var reveal = el('div', { class: 'key-reveal' },
-          el('div', { class: 'key-cap', text: '请立即复制保存，关闭后将无法再次查看这个密钥（只能重新创建）' }),
-          el('code', { text: res.item.key }),
-          el('button', { class: 'btn btn--tinted btn--small', type: 'button', onclick: function () { copyText(res.item.key, this); } }, '复制密钥'));
-        openSheet('密钥已创建', [
-          el('div', { class: 'field-hint', style: { marginTop: '0' }, text: '「' + res.item.name + '」的调用密钥：' }),
-          reveal,
-          el('div', { class: 'field-hint', text: '用法：请求头带上 X-API-Key: ' + res.item.key.slice(0, 8) + '…' })
-        ], [el('button', { class: 'btn btn--prominent', type: 'button', onclick: closeSheet }, '我已保存')]);
-      }, function (err) {
-        createBtn.disabled = false;
-        errBox.textContent = err.message || '创建失败';
-      });
-    });
-    openSheet('新建调用密钥', body, [el('button', { class: 'btn btn--plain', type: 'button', onclick: closeSheet }, '取消'), createBtn]);
   }
 
   // ----- 设置 -----
