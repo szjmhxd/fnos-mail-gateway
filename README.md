@@ -14,6 +14,7 @@
 ## 功能特性
 
 - **授权码池**：每个账号保存名称、发件邮箱、SMTP 服务器 / 端口 / 加密方式（SSL / STARTTLS / 不加密）、授权码、发件人显示名、每日额度、启用开关、备注。支持 **测试发送**（真实走一次 SMTP）；授权码过期时在「编辑」里粘贴新的即可，账号 ID 与统计不变。
+- **给 Agent 的临时高权限 Key（1.1.0 新增，参考 [webhook-hub](https://github.com/szjmhxd/webhook-hub) 的临时 Key 设计）**：在「接入」页生成形如 `mgk_<8位ID>_<随机串>` 的临时 Key，填写用途 / 领取人、有效期（1~1440 分钟，默认 60）并勾选权限范围（`send`、`accounts:read/write`、`keys:read/write`、`logs:read`、`settings:read/write`）。完整明文只在生成时显示一次，库里只存 SHA-256；过期或被吊销立即失效（401 `agent_key_expired` / `agent_key_revoked`），缺权限返回 403 `forbidden`。列表展示生效中 / 已过期 / 已吊销、剩余时间、请求与成功 / 失败统计，可两步确认吊销；过期或吊销超过 30 天的记录在下次生成时自动清理。Agent 可拿它调用 `/api/agent/*` 管理账号、调用密钥、查看日志统计与读改设置，但**不能**管理临时 Key 本身（防止提权）。
 - **两种发信模式**
   - **自动均衡**（不传 `from`）：平滑加权轮询（Smooth Weighted Round-Robin）。权重 = 今日剩余额度；未知额度的账号权重 = 已知额度账号的平均剩余；全部未知时权重都为 1 → 等价于严格交替轮询。只会选「启用、不在冷却、未超今日额度」的账号。
   - **指定邮箱**（传 `from`）：只用该账号发送，忽略额度与冷却，失败不切换（方便你知道到底是谁的问题）。
@@ -23,8 +24,8 @@
 - **邮件能力**：纯文本 `text` + HTML `html`（同时给则生成 multipart/alternative）、多收件人 `to` / `cc` / `bcc`（字符串、逗号分隔或数组，总数 ≤ 50）、附件 `attachments`（Base64，也接受 `data:...;base64,` 前缀，总大小 ≤ 10 MB）、`from_name` 发件人显示名、UTF-8 主题 / 文件名自动 RFC 2047 编码。SMTP 超时 20 秒，每次尝试独立连接。
 - **管理界面（Apple HIG 风格）**：系统字体栈、语义色、浅色 / 深色跟随系统、≥900px 左侧边栏、窄屏底部标签栏、44px 触控热区；对比度经 `apple-design/scripts/contrast.mjs` 校验（浅色 / 深色全部 ≥ 4.5:1），不加载任何外链字体 / 脚本 / 图片。
 - **两种访问方式**
-  - 管理界面与 `/api/v1/*`：走**飞牛统一网关**（`/app/mail-gateway`，unix socket `app.sock`），登录态由飞牛校验，应用不需要访问令牌或密码。
-  - 独立发信 API 端口（默认 `0.0.0.0:18765`，需要调用密钥）：方便青龙 / 脚本 / 其他设备直接 HTTP 调用；端口、监听地址、开关都能在「设置」里热改，也可以直接关掉（关闭后仍可经飞牛网关调用 `/app/mail-gateway/api/v1/send`）。
+  - 管理界面与 `/api/v1/*`、`/api/agent/*`：走**飞牛统一网关**（`/app/mail-gateway`，unix socket `app.sock`），登录态由飞牛校验，应用不需要访问令牌或密码。
+  - 独立发信 API 端口（默认 `0.0.0.0:18765`，需要调用密钥）：方便青龙 / 脚本 / 其他设备直接 HTTP 调用；端口、监听地址、开关都能在「设置」里热改，也可以直接关掉（关闭后仍可经飞牛网关调用 `/app/mail-gateway/api/v1/send`）。`mgw_` 调用密钥与 `mgk_` 临时高权限 Key 都可以在这个端口用。
 
 ## 图形化管理界面
 
@@ -47,12 +48,20 @@
 | **设置（端口、均衡与快速发信测试）** | **手机宽度** |
 | ![设置](docs/screenshots/settings-desktop-light.png) | ![手机宽度](docs/screenshots/overview-mobile-light.png) ![手机宽度-账号](docs/screenshots/accounts-mobile-light.png) |
 
+**临时高权限 Key（给 Agent 用，1.1.0）**
+
+| 临时 Key 列表（生效中 / 已过期 / 已吊销） | 生成临时 Key（用途、有效期、权限范围） |
+| --- | --- |
+| ![临时高权限 Key](docs/screenshots/api-agent-desktop-light.png) | ![生成临时 Key](docs/screenshots/api-agent-sheet-desktop-light.png) |
+| **生成成功：明文只显示一次** | **深色模式** |
+| ![临时 Key 已生成](docs/screenshots/api-agent-reveal.png) | ![临时 Key 深色](docs/screenshots/api-agent-desktop-dark.png) |
+
 | 页面 | 能做什么 |
 | --- | --- |
 | **概览** | 今日成功 / 失败、可用账号、已知剩余额度、累计请求；发信 API 与管理界面接入状态；各账号就绪 / 冷却中 / 今日额度已用完 / 已停用状态与今日用量进度条；最近 8 条发送结果 |
 | **账号** | 账号卡片（授权码是否已保存、今日用量进度、累计成功 / 失败 / 成功率 / 最近使用、最近错误）；添加 / 编辑（弹层表单，保存按钮固定在底部）、启用开关、**测试发送**（填收件人真实发一封）、两步确认删除 |
 | **记录** | 全部 / 成功 / 失败分段筛选 + 按账号下拉筛选；每条显示主题、时间、脱敏后的发件人 → 收件人、耗时、结果；失败原因红字展示；「自动均衡 · 尝试了 N 个账号」提示；「加载更多」最多到 1000 条 |
-| **接入** | 发信接口地址与运行状态、两种发信方式说明、自动均衡 / 指定邮箱两条可一键复制的 `curl` 示例、请求字段表、响应示例与错误码说明；调用密钥列表（前缀、请求 / 成功 / 失败、最近使用）与新建密钥（明文只显示一次，可复制） |
+| **接入** | 发信接口地址与运行状态、两种发信方式说明、自动均衡 / 指定邮箱两条可一键复制的 `curl` 示例、请求字段表、响应示例与错误码说明；调用密钥列表（前缀、请求 / 成功 / 失败、最近使用）与新建密钥（明文只显示一次，可复制）；**临时高权限 Key**：给 Agent 用的 `mgk_` 临时 Key（用途 / 领取人、有效期、权限范围勾选、明文只显示一次、状态与吊销、调用示例） |
 | **设置** | 独立 API 端口开关 / 监听地址 / 端口 / 对外访问地址；失败冷却分钟数与单次最多尝试账号数；保存后立即生效（端口会热重启）；**快速发信测试**（可选自动均衡或指定账号） |
 
 ## 安装与首次使用
@@ -65,6 +74,7 @@
    - 139 邮箱：`smtp.139.com`，`465`，`SSL/TLS`。
    - 保存后点该账号的「**测试发送**」填自己的 QQ 邮箱收一封，确认授权码可用。
 4. 进入「**接入**」页 → **新建密钥** → 复制一次性显示的 `mgw_…` 明文保存好。
+   - 需要让 Agent 临时帮你改账号 / 建密钥 / 查日志时：在同一页「**临时高权限 Key**」→「生成临时 Key」→ 填用途、有效期、勾选权限范围 → 复制一次性显示的 `mgk_…` 发给它；用完点「吊销」或等它过期。
 5. 用 `curl` 或脚本调用 `http://<飞牛局域网/Tailscale IP>:18765/api/v1/send`（或在「设置」里换端口 / 关掉端口，改走飞牛网关地址 `http://<飞牛地址>/app/mail-gateway/api/v1/send`）。
 
 > 以 163 发 QQ 为例：先在账号里添加 163（授权码）和 QQ（授权码），QQ 免费额度比 163 高时把 163 的每日额度填小、QQ 填大，不传 `from` 的请求就会自动按剩余额度倾斜；不知道额度就留 0，会按账号交替轮询。
@@ -77,7 +87,7 @@
 | --- | --- |
 | 独立端口地址（默认） | `http://<NAS IP>:18765`（局域网 / Tailscale；`API_BIND` 默认 `0.0.0.0`，可在设置里改 `127.0.0.1` 或关闭） |
 | 飞牛网关地址 | `http://<飞牛地址>/app/mail-gateway`（飞牛登录态校验，免 Key；也可带 Key 以便计入密钥统计） |
-| 鉴权（独立端口必填） | `X-API-Key: mgw_…` 或 `Authorization: Bearer mgw_…` |
+| 鉴权（独立端口必填） | `X-API-Key: mgw_…` 或 `Authorization: Bearer mgw_…`；带 `send` 权限的 `mgk_…` 临时高权限 Key 也可调用（同样需要请求头） |
 | 请求格式 | `Content-Type: application/json` 或 `application/x-www-form-urlencoded`（表单里数组字段可用逗号分隔） |
 | 请求体上限 | 16 MB（附件总大小 ≤ 10 MB） |
 | 字符集 | UTF-8 |
@@ -155,6 +165,8 @@ curl -X POST "http://100.100.10.77:18765/api/v1/send" \
 | 400 | `account_not_found` | `from` 指定的账号不存在（自动模式下找不到会 `bad_request`） |
 | 400 | `account_disabled` | `from` 指定的账号已停用 |
 | 401 | `unauthorized` | 缺少或无效的 `X-API-Key`（独立端口） |
+| 401 | `agent_key_expired` / `agent_key_revoked` | 用的是 `mgk_` 临时高权限 Key，但已过期 / 已被吊销 |
+| 403 | `forbidden` | `mgk_` 临时高权限 Key 没有本次操作需要的权限（`error` 里写明缺哪个 scope） |
 | 404 | `not_found` | 路径不存在；管理接口只在飞牛网关（或 `--web` 预览）可见，独立端口不可见 |
 | 413 | `payload_too_large` | 请求体超过 16 MB |
 | 429 | `quota_exhausted` | 所有启用账号今日额度都已用完，次日 00:00 自动重置 |
@@ -166,11 +178,42 @@ curl -X POST "http://100.100.10.77:18765/api/v1/send" \
 
 | 接口 | 鉴权 | 说明 |
 | --- | --- | --- |
-| `GET /api/health` | 否 | `{ "ok": true, "app": "mail-gateway", "version": "1.0.1" }` |
-| `GET /api/v1/accounts` | 独立端口需 Key | 账号列表（不含授权码）与当前统计日 |
-| `GET /api/v1/stats` | 独立端口需 Key | 总计、按账号统计、按密钥统计、已知剩余额度 |
+| `GET /api/health` | 否 | `{ "ok": true, "app": "mail-gateway", "version": "1.1.0" }` |
+| `GET /api/v1/accounts` | 独立端口需 Key | 账号列表（不含授权码）与当前统计日；`mgk_` 需 `accounts:read` |
+| `GET /api/v1/stats` | 独立端口需 Key | 总计、按账号统计、按密钥统计、已知剩余额度；`mgk_` 需 `logs:read` |
 
-管理接口（仅飞牛网关 / `--web` 预览可见，界面自己在用）：`GET /api/overview`、`GET|POST /api/accounts`、`POST|PUT|DELETE /api/accounts/<id>`、`POST /api/accounts/<id>/test`、`GET|POST /api/keys`、`POST /api/keys/<id>/toggle`、`DELETE /api/keys/<id>`、`GET /api/logs?limit=&account=&status=`、`GET|POST /api/settings`、`POST /api/actions/send`。
+管理接口（仅飞牛网关 / `--web` 预览可见，界面自己在用）：`GET /api/overview`、`GET|POST /api/accounts`、`POST|PUT|DELETE /api/accounts/<id>`、`POST /api/accounts/<id>/test`、`GET|POST /api/keys`、`POST /api/keys/<id>/toggle`、`DELETE /api/keys/<id>`、`GET /api/logs?limit=&account=&status=`、`GET|POST /api/settings`、`POST /api/actions/send`、`GET|POST /api/agent-keys`、`POST /api/agent-keys/<id>/revoke`。
+
+### 临时高权限 API（`/api/agent/*`，给 Agent 用）
+
+用「接入」页生成的 **`mgk_…` 临时高权限 Key** 鉴权（请求头 `X-API-Key: mgk_…` 或 `Authorization: Bearer mgk_…`）；飞牛统一网关地址与独立 API 端口 `18765` 都可用。完整明文只在生成时返回一次；每次成功鉴权都会累计该 Key 的请求数与最近使用时间。
+
+| 接口 | 需要的权限 | 说明 |
+| --- | --- | --- |
+| `GET /api/agent/me` | 任意有效 Key | 当前 Key 信息（名称、权限、过期时间、请求 / 成功 / 失败统计）、服务器时间与版本、可用权限目录 |
+| `POST /api/agent/send` | `send` | 发信，请求字段与响应同 `/api/v1/send`；成功 / 失败计入该临时 Key 统计 |
+| `GET /api/agent/accounts` | `accounts:read` | 账号列表、额度与状态（授权码不回传） |
+| `POST /api/agent/accounts` | `accounts:write` | 新增账号 |
+| `POST|PUT /api/agent/accounts/<id>` | `accounts:write` | 修改账号（授权码留空表示不修改） |
+| `DELETE /api/agent/accounts/<id>` | `accounts:write` | 删除账号 |
+| `POST /api/agent/accounts/<id>/test` | `accounts:write` | 用指定账号真实发一封测试邮件 |
+| `GET /api/agent/keys` | `keys:read` | `mgw_` 调用密钥列表与统计（不含明文） |
+| `POST /api/agent/keys` | `keys:write` | 新建 `mgw_` 调用密钥（明文只在创建响应里返回一次） |
+| `POST /api/agent/keys/<id>/toggle` | `keys:write` | 启用 / 停用调用密钥 |
+| `DELETE /api/agent/keys/<id>` | `keys:write` | 删除调用密钥 |
+| `GET /api/agent/logs?limit=&account=&status=` | `logs:read` | 发送历史 |
+| `GET /api/agent/stats` | `logs:read` | 汇总、按账号、按调用密钥统计 |
+| `GET /api/agent/settings` | `settings:read` | 网关设置与 API 端口状态 |
+| `POST /api/agent/settings` | `settings:write` | 修改设置（端口变更会立即热重启独立 API 端口） |
+
+```bash
+curl "http://100.100.10.77:18765/api/agent/me" -H "X-API-Key: mgk_你的临时Key"
+curl -X POST "http://100.100.10.77:18765/api/agent/send" \
+  -H "X-API-Key: mgk_你的临时Key" -H "Content-Type: application/json" \
+  -d '{"to":"you@qq.com","subject":"告警","text":"磁盘使用率 92%"}'
+```
+
+临时 Key 本身只能在飞牛网关登录态下管理（`/api/agent-keys`），`mgk_` Key 无法创建 / 吊销临时 Key。
 
 ## 均衡算法细节
 
@@ -191,6 +234,7 @@ curl -X POST "http://100.100.10.77:18765/api/v1/send" \
 | `mail-gateway.env` | 配置：`API_ENABLED=1`、`API_BIND=0.0.0.0`、`API_PORT=18765`、`COOLDOWN_MINUTES=5`、`MAX_ATTEMPTS=3`、`PUBLIC_URL=`（留空自动用访问域名 + 端口）。界面「设置」保存时同步写回并热生效；手动编辑后需重启应用 |
 | `accounts.json` | 发件账号（含 SMTP 授权码原文，权限 600） |
 | `api-keys.json` | 调用密钥（仅 `sha256` 哈希 + 前缀，权限 600） |
+| `agent-keys.json` | 临时高权限 Agent Key（仅 `sha256` 哈希 + 前缀、权限范围、创建 / 过期 / 吊销时间与请求统计，权限 600） |
 | `stats.json` | 统计（含当日日期、各账号 / 各密钥计数、冷却截止时间） |
 | `history.jsonl` | 发送历史（每行一条 JSON；最多 5000 行，文件超过 4 MB 时裁剪旧记录） |
 | `logs/mail-gateway.log`、`logs/lifecycle.log` | 运行日志与启停日志 |
@@ -214,6 +258,7 @@ python3 /var/apps/mail-gateway/target/mail_gateway.py --data-dir /tmp/mgw --web 
 
 - **SMTP 授权码以原文保存在 `accounts.json`（0600，仅 root 可读）**：服务登录 SMTP 需要原文，无法只存哈希；请限制 NAS 的 SSH / 文件访问权限，不要把数据目录同步到公共位置。界面与接口永远不会回传授权码。
 - **调用密钥只存 SHA-256**，明文只在创建时显示一次；泄露后删除并重建即可。
+- **临时高权限 Key（`mgk_`）权限很大**（可增删账号、增删调用密钥、改设置）：只发给需要临时维护的 Agent，按最小权限勾选 scope、有效期尽量短（默认 60 分钟，最长 24 小时），用完可在列表里吊销或等它过期；不要写进仓库、聊天记录或日志，也不要暴露到公网。
 - **独立 API 端口（18765）是明文 HTTP**，`X-API-Key` 会以明文经过网络：只建议在局域网 / Tailscale / WireGuard 等可信网络内使用，**不要直接映射到公网**；可把 `API_BIND` 改成 `127.0.0.1`（只允许本机）或在「设置」里关闭该端口，改走飞牛统一网关（由飞牛校验登录态）。
 - 管理界面经飞牛统一网关访问，没有额外密码；能登录飞牛同一用户体系的人都能打开（与摄像头回放台 / 飞牛小管家一致）。
 - 本应用只做「按你配置的授权码通过该邮箱的官方 SMTP 发信」，不会绕过邮箱自身的频率与额度限制；请合理填写每日额度，避免账号被服务商风控。
@@ -221,7 +266,7 @@ python3 /var/apps/mail-gateway/target/mail_gateway.py --data-dir /tmp/mgw --web 
 ## 从源码构建与测试
 
 ```bash
-# 1. 单元测试（27 个，纯标准库，不需网络；FakeSMTP 替代真实 SMTP）
+# 1. 单元测试（37 个，纯标准库，不需网络；FakeSMTP 替代真实 SMTP）
 python -W ignore -m unittest discover -s tests
 
 # 2. 前端语法检查 + 对比度校验（Apple HIG）
@@ -230,7 +275,7 @@ node C:/Users/szjm/.agents/skills/apple-design/scripts/contrast.mjs vendor/app/u
 
 # 3. 打包 fpk（输出 dist/mail-gateway_<版本>_all.fpk 与 dist/SHA256SUMS.txt）
 node scripts/build-fpk.mjs
-node scripts/build-fpk.mjs --version 1.0.1 --platform all
+node scripts/build-fpk.mjs --version 1.1.0 --platform all
 
 # 4. 重新生成图标（需要 ffmpeg）
 FFMPEG=/path/to/ffmpeg python scripts/make_icons.py
@@ -249,6 +294,7 @@ FFMPEG=/path/to/ffmpeg python scripts/make_icons.py
 | [knadh/smtppool](https://github.com/knadh/smtppool) | MIT | SMTP 连接池的工程实践（连接复用 / 超时 / 错误分类思路）；本项目为每次尝试新建短连接（单次请求量小、更简单可靠） |
 | [szjmhxd/xiaomi-camera-viewer](https://github.com/szjmhxd/xiaomi-camera-viewer)、[szjmhxd/fnos-port-manager](https://github.com/szjmhxd/fnos-port-manager) | — | 飞牛 fpk 的打包结构、飞牛统一网关（`app.sock` + `gatewayPrefix` + iframe）接入方式、桌面弹窗与「独立页面打开」方式、Apple HIG 风格界面基座 |
 | [szjmhxd/epic-claimer-fpk](https://github.com/szjmhxd/epic-claimer-fpk/releases/tag/v1.3.0) | — | v1.0.1 修复「桌面弹窗打开无样式」的做法：服务端注入 `<base href="/<前缀>/">`、`cmd/main` 导出 `*_BASE_PATH`、CSP `base-uri 'self'`、静态资源 404 记 WARN 日志、独立页面按钮用网关绝对地址 |
+| [szjmhxd/webhook-hub](https://github.com/szjmhxd/webhook-hub) | — | v1.1.0「给 Agent 的临时高权限 Key」的设计参考：`/admin/agent-keys` 页的「用途 / 领取人 + 有效期（分钟）+ 权限范围勾选 + 明文只生成时展示一次 + 已生成列表（已过期状态）」交互，以及 `/api/agent/*` + scope 校验、`X-API-Key` / `Authorization: Bearer` 鉴权的接入约定 |
 
 ## 目录结构
 
@@ -269,13 +315,15 @@ mail-gateway/
 │   ├── build-fpk.mjs            # 零依赖 fpk 打包器
 │   ├── make_icons.py            # ffmpeg 缩放图标
 │   ├── icon_source.svg / .png   # 图标源图（1024×1024 透明底）
-├── tests/test_core.py           # 27 个 unittest
+├── tests/test_core.py           # 37 个 unittest
 ├── docs/screenshots/            # README 界面截图
 ├── AGENTS.md                    # 开发约定
 └── LICENSE                      # MIT
 ```
 
 ## 更新记录
+
+- **1.1.0**（2026-12-26）· 新增「给 Agent 的临时高权限 Key」：`mgk_` 临时 Key（用途 / 领取人、有效期 1~1440 分钟、权限范围勾选、明文只显示一次、库里只存 SHA-256、过期 / 吊销立即失效、列表状态与两步确认吊销）；新增 `/api/agent/*` 高权限接口（me / send / accounts / keys / logs / stats / settings，按 scope 授权），`/api/v1/send`、`/api/v1/accounts`、`/api/v1/stats` 也接受带对应权限的 `mgk_` Key；「接入」页新增临时 Key 区块与生成弹层。新增 `AgentKeyTests`、`AgentApiTests`（共 37 个测试）。升级保留 `/var/apps/mail-gateway/var` 下全部数据（新增 `agent-keys.json`）。
 
 - **1.0.1**（2026-12-26）· 修复：在飞牛桌面弹窗打开后页面无样式、favicon 变成巨大黑图、按钮无响应（无尾斜杠地址 `/app/mail-gateway` 导致 `app.css` / `app.js` / `favicon.svg` 相对路径 404）。服务端返回 HTML 时注入 `<base href="/app/mail-gateway/">`，`cmd/main` 导出 `MAIL_GATEWAY_BASE_PATH`，CSP `base-uri` 改为 `'self'`，静态资源 404 写 WARN 日志；工具栏按钮改名「独立页面打开」并改用网关绝对地址打开。新增 `GatewayPrefixTests`（网关无尾斜杠入口 base 注入与资源 200、根预览 `<base href="/">`、404 WARN、环境变量优先），测试共 27 个。升级保留 `/var/apps/mail-gateway/var` 下全部数据。
 - **1.0.0**（2026-12-25）· 首个版本：多邮箱授权码池、自动均衡（按剩余额度加权平滑轮询 / 未知额度严格交替）、指定邮箱发送、失败切换与冷却、`mgw_` 调用密钥与按密钥统计、发送历史、Apple HIG 管理界面、飞牛统一网关接入、fpk 打包。
