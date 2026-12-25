@@ -1,5 +1,5 @@
 appname               = mail-gateway
-version               = 1.0.1
+version               = 1.1.0
 display_name          = 邮件网关
 desc                  = 把多个公共邮箱（163 / QQ / 139 等）的 SMTP 授权码集中成一个发信池，对外提供「邮箱授权码风格」的发信 API：支持指定邮箱发送，也支持不指定时按今日剩余额度加权自动均衡（额度多的多发、少的少发，没填额度则严格交替轮询），发送失败自动冷却并换下一个账号；按授权码（账号）与调用密钥统计请求数、成功 / 失败次数和最近错误，并可查看发送历史。原生 fnOS 服务（纯 Python 标准库 + 系统自带 python3，不依赖 Docker、不内置数据库），管理界面与飞牛小管家 / 摄像头回放台一样接入飞牛统一网关（Unix Socket，管理界面不占 TCP 端口，登录态由飞牛校验，不需要访问令牌或密码），从飞牛桌面图标在飞牛 Web 弹窗打开，工具栏「独立页面」可在浏览器新标签页独立打开并复用飞牛登录态。发信 API 默认额外监听 18765 端口（X-API-Key 鉴权，可在界面里改端口或关闭，只走飞牛网关也能调用）。
 source                = thirdparty
@@ -11,4 +11,4 @@ os_min_version        = 1.1.3100
 desktop_uidir         = ui
 desktop_applaunchname = mail-gateway.main
 ctl_stop              = true
-changelog             = 1.0.1：修复从飞牛桌面弹窗打开后页面无样式、图标超大、按钮无响应的问题（参考 epic-claimer-fpk v1.3.0）——飞牛统一网关打开的是无尾斜杠地址 /app/mail-gateway，index.html 里的相对路径 app.css / app.js / favicon.svg 被解析到 /app/ 下 404；现由服务端返回 HTML 时注入 <base href="/app/mail-gateway/">（cmd/main 同时导出 MAIL_GATEWAY_BASE_PATH，即使网关剥掉前缀也能算对），CSP 的 base-uri 改为 'self'，静态资源 404 写入 WARN 日志；工具栏按钮改名「独立页面打开」并用网关绝对地址（location.origin + BASE + hash）在新标签页打开。1.0.0：首个版本。多邮箱授权码池 + 发信 API；支持指定邮箱发送与按剩余额度加权 / 交替轮询自动均衡；失败自动冷却切换；按账号与调用密钥统计请求、成功、失败；Apple HIG 风格管理界面（概览 / 账号 / 记录 / 接入 / 设置，跟随系统深浅色），接入飞牛统一网关并支持独立页面打开；命令行入口 mail-gateway（start / stop / restart / status / --version / --web）。设计参考 tsfoni/SmartRelay 的日额度跟踪与故障切换思路。
+changelog             = 1.1.0：新增「给 Agent 的临时高权限 Key」（mgk_ 临时 Key：用途/领取人、有效期 1~1440 分钟默认 60、权限范围勾选 send / accounts:read|write / keys:read|write / logs:read / settings:read|write；完整明文只在生成时返回一次，库里只存 SHA-256；过期或被吊销立即失效，超过 30 天自动清理；接入页可查看生效中/已过期/已吊销状态、请求与成功/失败统计并两步确认吊销），新增 /api/agent/* 高权限接口（me、send、accounts、keys、logs、stats、settings，按 scope 授权，飞牛统一网关与独立 API 端口均可用），/api/v1/send、/api/v1/accounts、/api/v1/stats 也接受带对应权限的 mgk_ Key；设计参考 webhook-hub 的临时 Key 与 Agent 接入约定。1.0.1：修复从飞牛桌面弹窗打开后页面无样式、图标超大、按钮无响应的问题（参考 epic-claimer-fpk v1.3.0）——飞牛统一网关打开的是无尾斜杠地址 /app/mail-gateway，index.html 里的相对路径 app.css / app.js / favicon.svg 被解析到 /app/ 下 404；现由服务端返回 HTML 时注入 <base href="/app/mail-gateway/">（cmd/main 同时导出 MAIL_GATEWAY_BASE_PATH，即使网关剥掉前缀也能算对），CSP 的 base-uri 改为 'self'，静态资源 404 写入 WARN 日志；工具栏按钮改名「独立页面打开」并用网关绝对地址（location.origin + BASE + hash）在新标签页打开。1.0.0：首个版本。多邮箱授权码池 + 发信 API；支持指定邮箱发送与按剩余额度加权 / 交替轮询自动均衡；失败自动冷却切换；按账号与调用密钥统计请求、成功、失败；Apple HIG 风格管理界面（概览 / 账号 / 记录 / 接入 / 设置，跟随系统深浅色），接入飞牛统一网关并支持独立页面打开；命令行入口 mail-gateway（start / stop / restart / status / --version / --web）。设计参考 tsfoni/SmartRelay 的日额度跟踪与故障切换思路。
