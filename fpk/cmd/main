@@ -90,7 +90,10 @@ start_app() {
     rm -f "${s}" 2>/dev/null
   done
   # 守护进程：监听飞牛统一网关 unix socket，并按设置（默认开启 18765，API_ENABLED=0 可关闭）监听独立发信 API 端口
+  # MAIL_GATEWAY_BASE_PATH：统一网关子路径前缀，服务端据此给 index.html 注入 <base href="/app/mail-gateway/">，
+  # 即使网关把前缀剥掉、或无尾斜杠打开（/app/mail-gateway），相对路径的 app.css / app.js / favicon.svg 也能正确加载
   MAIL_GATEWAY_DATA_DIR="${DATA_DIR}" \
+    MAIL_GATEWAY_BASE_PATH="${GATEWAY_PREFIX}" \
     TRIM_APPDEST="${APP_DIR}" \
     TRIM_PKGVAR="${DATA_DIR}" \
     TZ="${TZ:-Asia/Shanghai}" \

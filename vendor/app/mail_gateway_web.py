@@ -46,12 +46,33 @@ STATIC_TYPES = {
 }
 CSP = (
     "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; "
-    "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+    "connect-src 'self'; base-uri 'self'; form-action 'none'; frame-ancestors 'self'"
 )
+STATIC_ASSET_EXTS = (".js", ".css", ".svg", ".png", ".ico", ".map")
 
 
 def web_dir() -> str:
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui")
+
+
+def gateway_base_path(request_path: str = "") -> str:
+    """统一网关子路径前缀（如 /app/mail-gateway）；本地预览 / 根路径返回 ""。
+
+    优先使用启动脚本（cmd/main）导出的 MAIL_GATEWAY_BASE_PATH（与 xiaomi-camera-viewer 的
+    CAM_BASE_PATH、epic-claimer 的 EPIC_BASE_PATH 同一做法：即使飞牛网关把前缀剥掉也能算对），
+    其次根据请求原始路径是否带网关前缀推断。
+
+    飞牛桌面弹窗打开的是无尾斜杠地址 /app/mail-gateway，浏览器会把 index.html 里的相对路径
+    app.css / app.js / favicon.svg 解析成 /app/app.css → 404（页面无样式、按钮无响应），
+    所以返回 HTML 时会按这个前缀注入 <base href="<前缀>/">（见 _serve_static）。
+    """
+    env = (os.environ.get("MAIL_GATEWAY_BASE_PATH") or os.environ.get("WEB_BASE_PATH") or "").strip()
+    if env.startswith("/") and env.strip("/"):
+        return "/" + env.strip("/")
+    for prefix in PREFIXES:
+        if request_path == prefix or request_path.startswith(prefix + "/"):
+            return prefix
+    return ""
 
 
 class _TCPServer(ThreadingHTTPServer):
@@ -173,20 +194,32 @@ def make_handler(gw, log, admin: bool):
                 raise GatewayError(401, "unauthorized", "API Key 无效或已删除")
             return rec
 
-        def _serve_static(self, filename, ctype, head_only=False):
+        def _serve_static(self, filename, ctype, head_only=False, raw_path=""):
             full = os.path.join(web_dir(), filename)
             try:
                 with open(full, "rb") as fh:
                     data = fh.read()
             except OSError:
                 return self._json(500, {"ok": False, "code": "static_missing", "error": "静态资源缺失，请重新安装应用"})
-            extra = {"Content-Security-Policy": CSP} if filename.endswith(".html") else None
+            extra = {}
+            if filename.endswith(".html"):
+                # 飞牛统一网关把应用挂在 /app/mail-gateway 下且地址没有尾斜杠：
+                # 注入 <base href="<前缀>/"> 后，index.html 里的相对路径 app.css / app.js / favicon.svg
+                # 才会指向前缀根，否则浏览器会去请求 /app/app.css → 404，页面无样式、按钮无响应。
+                base = gateway_base_path(raw_path)
+                html = data.decode("utf-8", "replace")
+                if "<head>" in html:
+                    html = html.replace("<head>", f'<head>\n<base href="{base}/">', 1)
+                    data = html.encode("utf-8")
+                extra["Content-Security-Policy"] = CSP
+                extra["Cache-Control"] = "no-store"
             return self._send(200, data, ctype, extra=extra, head_only=head_only)
 
         # ---- 路由 ----
         def _route(self, method, head_only=False):
             parsed = urlparse(self.path)
-            path = parsed.path
+            raw_path = parsed.path
+            path = raw_path
             for prefix in PREFIXES:
                 if path == prefix:
                     path = "/"
@@ -197,7 +230,7 @@ def make_handler(gw, log, admin: bool):
             qs = parse_qs(parsed.query)
             try:
                 if method == "GET":
-                    return self._route_get(path, qs, head_only)
+                    return self._route_get(path, qs, head_only, raw_path)
                 if method in ("POST", "PUT"):
                     return self._route_post(path, method)
                 if method == "DELETE":
@@ -211,9 +244,9 @@ def make_handler(gw, log, admin: bool):
                 log(f"接口异常 {method} {path}: {exc}\n{traceback.format_exc()}", "ERROR")
                 return self._json(500, {"ok": False, "code": "internal_error", "error": "服务器内部错误，请查看应用日志"})
 
-        def _route_get(self, path, qs, head_only):
+        def _route_get(self, path, qs, head_only, raw_path=""):
             if path in STATIC_TYPES:
-                return self._serve_static(*STATIC_TYPES[path], head_only=head_only)
+                return self._serve_static(*STATIC_TYPES[path], head_only=head_only, raw_path=raw_path)
             if path == "/api/health":
                 return self._json(200, {"ok": True, "app": APP_NAME, "version": APP_VERSION})
             if path == "/api/v1/accounts":
@@ -227,6 +260,10 @@ def make_handler(gw, log, admin: bool):
 
             if not admin:
                 return self._json(404, {"ok": False, "code": "not_found", "error": "not found"})
+
+            if admin and path.lower().endswith(STATIC_ASSET_EXTS):
+                # 静态资源没命中时记一笔：多半是网关前缀下相对路径没解析对，方便排查页面「无样式 / 白屏」
+                log(f"Web 静态资源 404: raw={raw_path} path={path}", "WARN")
 
             if path == "/api/overview":
                 return self._json(200, gw.overview())

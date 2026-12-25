@@ -528,6 +528,70 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(code, 200)
 
 
+class GatewayPrefixTests(unittest.TestCase):
+    """飞牛统一网关无尾斜杠地址 /app/mail-gateway 下的 HTML base 注入与相对静态资源解析。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.log_msgs = []
+        log = mg.Logger("", echo=False)
+        self.log = lambda msg, level="INFO": self.log_msgs.append((level, msg))
+        self.gw = mg.Gateway(self.tmp.name, log)
+        self.gw.settings.update({"API_ENABLED": "0"})
+        self.srv = web._TCPServer(("127.0.0.1", 0), web.make_handler(self.gw, self.log, admin=True))
+        self.port = self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        os.environ.pop("MAIL_GATEWAY_BASE_PATH", None)
+        self.tmp.cleanup()
+
+    def fetch(self, path):
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, resp.read().decode("utf-8", "replace"), dict(resp.headers)
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read().decode("utf-8", "replace"), dict(exc.headers)
+
+    def test_base_href_injected_and_assets_resolve(self):
+        # 1. 网关无尾斜杠入口：注入 <base href="/app/mail-gateway/">，CSP 允许 base
+        code, body, headers = self.fetch("/app/mail-gateway")
+        self.assertEqual(code, 200)
+        self.assertIn('<base href="/app/mail-gateway/">', body)
+        self.assertIn("base-uri 'self'", headers.get("Content-Security-Policy", ""))
+        self.assertEqual(headers.get("Cache-Control"), "no-store")
+
+        # 2. 相对路径资源在网关前缀下都能取到（浏览器按 base 解析后的真实请求路径）
+        for asset in ("/app/mail-gateway/app.css", "/app/mail-gateway/app.js", "/app/mail-gateway/favicon.svg"):
+            code, body, _h = self.fetch(asset)
+            self.assertEqual(code, 200, asset)
+            self.assertTrue(len(body) > 50, asset)
+        # 带尾斜杠 / index.html 也一样
+        code, body, _h = self.fetch("/app/mail-gateway/")
+        self.assertIn('<base href="/app/mail-gateway/">', body)
+        code, body, _h = self.fetch("/app/mail-gateway/index.html")
+        self.assertIn('<base href="/app/mail-gateway/">', body)
+
+        # 3. 本地预览（根路径）注入 <base href="/">
+        code, body, _h = self.fetch("/")
+        self.assertEqual(code, 200)
+        self.assertIn('<base href="/">', body)
+
+        # 4. 没注入 base 时浏览器会请求的错误路径 → 404 且写 WARN 日志，便于排查
+        code, _body, _h = self.fetch("/app/app.css")
+        self.assertEqual(code, 404)
+        self.assertTrue(any(level == "WARN" and "Web 静态资源 404" in msg and "/app/app.css" in msg for level, msg in self.log_msgs), self.log_msgs)
+
+        # 5. 启动脚本导出的 MAIL_GATEWAY_BASE_PATH 优先（即使网关把前缀剥掉、请求到达时是 /）
+        os.environ["MAIL_GATEWAY_BASE_PATH"] = "/app/mail-gateway"
+        code, body, _h = self.fetch("/")
+        self.assertIn('<base href="/app/mail-gateway/">', body)
+        self.assertNotIn('<base href="/">', body)
+
+
 class RuntimeTests(unittest.TestCase):
     """真实监听端口的运行时行为：独立 API 端口热启停、脚本入口的异常映射。"""
 

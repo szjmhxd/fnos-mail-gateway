@@ -108,10 +108,12 @@
     try { return window.parent !== window; } catch (e) { return true; }
   }
 
-  // 独立页面：在新标签页打开当前飞牛统一网关地址（/app/mail-gateway/...），复用飞牛登录态，不需要端口或令牌
+  // 独立页面：在新标签页打开当前飞牛统一网关地址（如 https://<NAS>/app/mail-gateway/#/accounts），
+  // 飞牛网关会校验同一浏览器的飞牛登录态，所以不需要端口、也不需要应用访问令牌。
   function openStandalone() {
+    var url = location.origin + BASE + (location.hash || ('#/' + state.tab));
     var a = document.createElement('a');
-    a.href = location.href;
+    a.href = url;
     a.target = '_blank';
     a.rel = 'noopener';
     document.body.appendChild(a);
@@ -261,7 +263,7 @@
     actions.appendChild(el('button', { class: 'btn btn--tinted btn--compact', type: 'button', 'aria-label': '刷新', onclick: function () { loadTab(state.tab, false, true); } },
       icon('refresh'), el('span', { class: 'btn-label', text: '刷新' })));
     actions.appendChild(el('button', { class: 'btn btn--tinted btn--compact', type: 'button', 'aria-label': '独立页面打开', onclick: openStandalone },
-      icon('external'), el('span', { class: 'btn-label', text: '独立页面' })));
+      icon('external'), el('span', { class: 'btn-label', text: '独立页面打开' })));
   }
 
   function updateSidebarFoot() {
