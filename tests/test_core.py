@@ -1081,6 +1081,246 @@ class AgentApiTests(unittest.TestCase):
         self.assertEqual(code, 401)
         self.assertEqual(body["code"], "agent_key_expired")
 
+    def test_session_api_admin_and_agent(self):
+        self.req(self.admin_port, "POST", "/api/accounts", {
+            "name": "163 主号", "email": "a@163.com", "smtp_host": "smtp.163.com", "password": "code-a",
+        })
+        # 管理侧（飞牛统一网关）新建 / 列出会话
+        code, body = self.req(self.admin_port, "POST", "/api/sessions", {"name": "bettergi", "display_name": "BetterGI"})
+        self.assertEqual(code, 200, body)
+        sess = body["item"]
+        self.assertTrue(sess["key"].startswith("mgw_"))
+        code, body = self.req(self.admin_port, "GET", "/api/sessions")
+        self.assertEqual(code, 200)
+        self.assertEqual([s["id"] for s in body["sessions"]], [sess["id"]])
+        # 独立 API 端口不暴露管理侧 /api/sessions
+        code, body = self.req(self.api_port, "GET", "/api/sessions")
+        self.assertEqual(code, 404)
+        # 用会话密钥发信 → 统计/记录归到该会话
+        code, body = self.req(self.api_port, "POST", "/api/v1/send", {"to": "dest@qq.com", "subject": "会话发信", "text": "t"}, {"X-API-Key": sess["key"]})
+        self.assertEqual(code, 200, body)
+        code, body = self.req(self.admin_port, "GET", "/api/logs?session=" + sess["id"])
+        self.assertEqual(code, 200)
+        self.assertEqual(len(body["logs"]), 1)
+        self.assertEqual(body["logs"][0]["session"]["name"], "bettergi")
+        code, body = self.req(self.admin_port, "GET", "/api/sessions")
+        self.assertEqual(body["sessions"][0]["stats"]["ok"], 1)
+
+        # 只有 sessions:read 的临时 Key：能看会话（含密钥明文），不能改
+        code, body = self.req(self.admin_port, "POST", "/api/agent-keys", {"name": "只读会话", "scopes": ["sessions:read", "logs:read"]})
+        ro_hdr = {"X-API-Key": body["item"]["key"]}
+        code, body = self.req(self.api_port, "GET", "/api/agent/sessions", headers=ro_hdr)
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["sessions"][0]["key"], sess["key"])
+        code, body = self.req(self.api_port, "POST", "/api/agent/sessions", {"name": "nope"}, ro_hdr)
+        self.assertEqual(code, 403)
+        self.assertIn("sessions:write", body["error"])
+        code, body = self.req(self.api_port, "POST", f"/api/agent/sessions/{sess['id']}/rotate", {}, ro_hdr)
+        self.assertEqual(code, 403)
+        code, body = self.req(self.api_port, "GET", f"/api/agent/logs?session={sess['id']}", headers=ro_hdr)
+        self.assertEqual(code, 200)
+        self.assertEqual(len(body["logs"]), 1)
+
+        # 全权限临时 Key：建会话 → 用返回的密钥发信 → 轮换（旧密钥 401）→ 停用 → 删除
+        code, body = self.req(self.admin_port, "POST", "/api/agent-keys", {"name": "全权限"})
+        full_hdr = {"Authorization": "Bearer " + body["item"]["key"]}
+        code, body = self.req(self.api_port, "POST", "/api/agent/sessions", {"name": "epic-claimer", "display_name": "Epic 领取"}, full_hdr)
+        self.assertEqual(code, 200, body)
+        ep = body["item"]
+        code, body = self.req(self.api_port, "POST", "/api/v1/send", {"to": "dest@qq.com", "subject": "Epic", "text": "t"}, {"X-API-Key": ep["key"]})
+        self.assertEqual(code, 200, body)
+        code, body = self.req(self.api_port, "POST", f"/api/agent/sessions/{ep['id']}/rotate", {}, full_hdr)
+        self.assertEqual(code, 200, body)
+        self.assertNotEqual(body["item"]["key"], ep["key"])
+        code, body = self.req(self.api_port, "POST", "/api/v1/send", {"to": "dest@qq.com", "subject": "旧密钥", "text": "t"}, {"X-API-Key": ep["key"]})
+        self.assertEqual(code, 401)
+        new_key = self.req(self.api_port, "GET", "/api/agent/sessions", headers=full_hdr)[1]["sessions"]
+        self.assertEqual(len(new_key), 2)
+        ep_key = [s for s in new_key if s["id"] == ep["id"]][0]["key"]
+        code, body = self.req(self.api_port, "POST", "/api/v1/send", {"to": "dest@qq.com", "subject": "新密钥", "text": "t"}, {"X-API-Key": ep_key})
+        self.assertEqual(code, 200, body)
+        code, body = self.req(self.api_port, "POST", f"/api/agent/sessions/{ep['id']}/toggle", {"enabled": False}, full_hdr)
+        self.assertEqual(code, 200, body)
+        self.assertFalse(body["item"]["enabled"])
+        code, body = self.req(self.api_port, "POST", "/api/v1/send", {"to": "dest@qq.com", "subject": "停用", "text": "t"}, {"X-API-Key": ep_key})
+        self.assertEqual(code, 401)
+        code, body = self.req(self.api_port, "POST", f"/api/agent/sessions/{ep['id']}", {"display_name": "Epic 免费游戏", "enabled": True}, full_hdr)
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["item"]["display_name"], "Epic 免费游戏")
+        code, body = self.req(self.api_port, "DELETE", f"/api/agent/sessions/{ep['id']}", headers=full_hdr)
+        self.assertEqual(code, 200, body)
+        code, body = self.req(self.api_port, "GET", "/api/agent/sessions", headers=full_hdr)
+        self.assertEqual([s["name"] for s in body["sessions"]], ["bettergi"])
+        # 管理侧轮换 + 删除
+        code, body = self.req(self.admin_port, "POST", f"/api/sessions/{sess['id']}/rotate")
+        self.assertEqual(code, 200, body)
+        code, body = self.req(self.api_port, "POST", "/api/v1/send", {"to": "dest@qq.com", "subject": "旧", "text": "t"}, {"X-API-Key": sess["key"]})
+        self.assertEqual(code, 401)
+        code, body = self.req(self.admin_port, "DELETE", f"/api/sessions/{sess['id']}")
+        self.assertEqual(code, 200, body)
+        code, body = self.req(self.admin_port, "GET", "/api/sessions")
+        self.assertEqual(body["sessions"], [])
+
+
+class SessionTests(BaseCase):
+    """会话（接入方）：每个会话一个专属 mgw_ 发信密钥，统计与发送记录按会话归属。"""
+
+    def test_create_key_plaintext_and_verify(self):
+        item = self.gw.create_session({"name": "bettergi", "display_name": "BetterGI", "remark": "每日委托检查"})
+        self.assertTrue(item["id"].startswith("c_"))
+        self.assertEqual(item["name"], "bettergi")
+        self.assertEqual(item["display_name"], "BetterGI")
+        self.assertEqual(item["remark"], "每日委托检查")
+        self.assertEqual(item["key_id"], self.gw.verify_key(item["key"])["id"])
+        self.assertTrue(item["key"].startswith("mgw_"))
+        self.assertTrue(item["key_available"])
+        self.assertTrue(item["enabled"])
+        self.assertEqual(item["stats"], {"requests": 0, "ok": 0, "failed": 0, "today_ok": 0, "today_failed": 0, "last_used_at": 0})
+        # 密钥文件只存哈希；会话文件才保存明文（仅管理员可见，用于复制）
+        keys_raw = open(self.gw.keys_path, encoding="utf-8").read()
+        self.assertNotIn(item["key"], keys_raw)
+        self.assertIn("hash", json.loads(keys_raw)["keys"][0])
+        self.assertIn(item["key"], open(self.gw.sessions_path, encoding="utf-8").read())
+        # 列表返回同一把密钥，可随时复制
+        listed = self.gw.list_sessions()
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0]["key"], item["key"])
+
+    def test_validation_and_duplicate(self):
+        with self.assertRaises(mg.GatewayError) as cm:
+            self.gw.create_session({"name": ""})
+        self.assertEqual(cm.exception.status, 400)
+        for bad in ("有 空格", "中文会话", "-dash", "a" * 41, "a/b"):
+            with self.assertRaises(mg.GatewayError):
+                self.gw.create_session({"name": bad})
+        first = self.gw.create_session({"name": "epic-claimer"})
+        self.assertEqual(first["display_name"], "epic-claimer")
+        with self.assertRaises(mg.GatewayError) as cm:
+            self.gw.create_session({"name": "epic-claimer"})
+        self.assertEqual(cm.exception.status, 409)
+        self.assertEqual(cm.exception.code, "session_exists")
+
+    def test_toggle_rotate_rename_delete(self):
+        self.add(name="163 主号", email="a@163.com")
+        item = self.gw.create_session({"name": "douyin-spark", "display_name": "抖音续火花"})
+        old_key = item["key"]
+        sid = item["id"]
+        # 发一封，统计记在会话上
+        res = self.gw.send({"to": "dest@qq.com", "subject": "续火花", "text": "ok"}, api_key=self.gw.verify_key(old_key))
+        self.assertEqual(res["account"]["email"], "a@163.com")
+        st = self.gw.list_sessions()[0]["stats"]
+        self.assertEqual((st["requests"], st["ok"], st["today_ok"], st["today_failed"]), (1, 1, 1, 0))
+        self.assertGreater(st["last_used_at"], 0)
+
+        # 停用：密钥立即失效；启用后恢复
+        updated = self.gw.update_session(sid, {"enabled": False})
+        self.assertFalse(updated["enabled"])
+        self.assertIsNone(self.gw.verify_key(old_key))
+        self.assertFalse(self.gw.list_keys()[0]["enabled"])
+        updated = self.gw.update_session(sid, {"enabled": True})
+        self.assertTrue(updated["enabled"])
+        self.assertIsNotNone(self.gw.verify_key(old_key))
+
+        # 改名 / 备注 / 标识
+        updated = self.gw.update_session(sid, {"display_name": "抖音火花", "remark": "心跳", "name": "douyin-new"})
+        self.assertEqual((updated["display_name"], updated["remark"], updated["name"]), ("抖音火花", "心跳", "douyin-new"))
+        other = self.gw.create_session({"name": "taken"})
+        with self.assertRaises(mg.GatewayError) as cm:
+            self.gw.update_session(other["id"], {"name": "douyin-new"})
+        self.assertEqual(cm.exception.status, 409)
+
+        # 轮换：旧密钥立即失效，新密钥可用，统计与记录继续累计
+        rotated = self.gw.rotate_session_key(sid)
+        self.assertNotEqual(rotated["key"], old_key)
+        self.assertIsNone(self.gw.verify_key(old_key))
+        self.assertIsNotNone(self.gw.verify_key(rotated["key"]))
+        self.assertEqual(rotated["id"], sid)
+        self.assertEqual(rotated["stats"]["requests"], 1)
+        res = self.gw.send({"to": "dest@qq.com", "subject": "轮换后", "text": "ok"}, api_key=self.gw.verify_key(rotated["key"]))
+        self.assertEqual(res["account"]["email"], "a@163.com")
+        self.assertEqual(self.gw.list_sessions()[0]["stats"]["requests"], 2)
+        self.assertEqual(len(self.gw.list_history(session=sid)), 2)
+
+        # 删除：会话与专属密钥一起删掉
+        self.gw.delete_session(sid)
+        self.assertIsNone(self.gw.verify_key(rotated["key"]))
+        self.assertNotIn(sid, [s["id"] for s in self.gw.list_sessions()])
+        with self.assertRaises(mg.GatewayError) as cm:
+            self.gw.delete_session(sid)
+        self.assertEqual(cm.exception.status, 404)
+
+    def test_legacy_keys_migrated_to_sessions(self):
+        legacy_plain = "mgw_" + "ab" * 16
+        legacy = {
+            "id": "k_aaaa1111", "name": "bettergi", "prefix": legacy_plain[:10] + "…",
+            "hash": mg.hashlib.sha256(legacy_plain.encode("utf-8")).hexdigest(),
+            "enabled": True, "created_at": 1700000000,
+        }
+        other = {
+            "id": "k_bbbb2222", "name": "青龙通知", "prefix": "mgw_cccccccc…",
+            "hash": mg.hashlib.sha256(b"mgw_other").hexdigest(), "enabled": False, "created_at": 1700000001,
+        }
+        mg.atomic_write_json(self.gw.keys_path, {"keys": [legacy, other]}, 0o600)
+        gw2 = mg.Gateway(self.data_dir)
+        sessions = gw2.list_sessions()
+        self.assertEqual(len(sessions), 2)
+        by_key = {s["key_id"]: s for s in sessions}
+        self.assertEqual(by_key["k_aaaa1111"]["name"], "bettergi")
+        self.assertEqual(by_key["k_aaaa1111"]["display_name"], "bettergi")
+        self.assertEqual(by_key["k_aaaa1111"]["created_at"], 1700000000)
+        # 旧密钥明文无法恢复，但继续有效
+        self.assertEqual(by_key["k_aaaa1111"]["key"], "")
+        self.assertFalse(by_key["k_aaaa1111"]["key_available"])
+        self.assertEqual(gw2.verify_key(legacy_plain)["id"], "k_aaaa1111")
+        # 中文名称无法当标识：回退成合法 slug，显示名保留中文；停用状态一起迁移
+        self.assertEqual(by_key["k_bbbb2222"]["name"], "session")
+        self.assertEqual(by_key["k_bbbb2222"]["display_name"], "青龙通知")
+        self.assertFalse(by_key["k_bbbb2222"]["enabled"])
+        # 再次启动不会重复迁移
+        gw3 = mg.Gateway(self.data_dir)
+        self.assertEqual(len(gw3.list_sessions()), 2)
+        # 轮换迁移来的会话后即可拿到新明文，旧明文立即失效
+        rotated = gw2.rotate_session_key(by_key["k_aaaa1111"]["id"])
+        self.assertTrue(rotated["key_available"])
+        self.assertTrue(rotated["key"].startswith("mgw_"))
+        self.assertIsNone(gw2.verify_key(legacy_plain))
+        self.assertEqual(gw2.verify_key(rotated["key"])["id"], "k_aaaa1111")
+
+    def test_send_stats_and_history_filter_by_session(self):
+        self.add(name="163 主号", email="a@163.com")
+        a = self.gw.create_session({"name": "bettergi", "display_name": "BetterGI"})
+        b = self.gw.create_session({"name": "clawhunt-vm", "display_name": "ClawHunt"})
+        key_a = self.gw.verify_key(a["key"])
+        key_b = self.gw.verify_key(b["key"])
+        self.gw.send({"to": "dest@qq.com", "subject": "A1", "text": "t"}, api_key=key_a)
+        self.gw.send({"to": "dest@qq.com", "subject": "A2", "text": "t"}, api_key=key_a)
+        self.gw.send({"to": "dest@qq.com", "subject": "B1", "text": "t"}, api_key=key_b)
+        # 失败也计入对应会话
+        FakeSMTP.bad_auth = {"a@163.com"}
+        with self.assertRaises(mg.GatewayError):
+            self.gw.send({"to": "dest@qq.com", "subject": "B2", "text": "t"}, api_key=key_b)
+        FakeSMTP.bad_auth = set()
+        stats = {s["name"]: s["stats"] for s in self.gw.list_sessions()}
+        self.assertEqual((stats["bettergi"]["requests"], stats["bettergi"]["ok"], stats["bettergi"]["today_ok"]), (2, 2, 2))
+        self.assertEqual((stats["clawhunt-vm"]["requests"], stats["clawhunt-vm"]["ok"], stats["clawhunt-vm"]["failed"]), (2, 1, 1))
+        self.assertEqual((stats["clawhunt-vm"]["today_ok"], stats["clawhunt-vm"]["today_failed"]), (1, 1))
+        # 记录按会话筛选：ID 与标识都行，未知会话返回空
+        logs_a = self.gw.list_history(session=a["id"])
+        self.assertEqual([r["subject"] for r in logs_a], ["A2", "A1"])
+        self.assertTrue(all(r["session"]["id"] == a["id"] and r["api_key"]["id"] == a["key_id"] for r in logs_a))
+        self.assertEqual([r["subject"] for r in self.gw.list_history(session="clawhunt-vm")], ["B2", "B1"])
+        self.assertEqual(self.gw.list_history(session="nope"), [])
+        self.assertEqual(len(self.gw.list_history(limit=10)), 4)
+        # 跨天后今日计数清零、累计保留
+        self.gw._stats["day"] = "2000-01-01"
+        stats = {s["name"]: s["stats"] for s in self.gw.list_sessions()}
+        self.assertEqual((stats["bettergi"]["today_ok"], stats["bettergi"]["ok"]), (0, 2))
+        # 概览也带会话
+        ov = self.gw.overview()
+        self.assertEqual(ov["summary"]["sessions"], 2)
+        self.assertEqual(ov["summary"]["sessions_enabled"], 2)
+        self.assertEqual(len(ov["sessions"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

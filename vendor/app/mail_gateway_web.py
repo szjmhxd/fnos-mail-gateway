@@ -194,7 +194,7 @@ def make_handler(gw, log, admin: bool):
             rec = gw.verify_key(plain)
             if rec is None:
                 if not plain:
-                    raise GatewayError(401, "unauthorized", "缺少 API Key：请在请求头带上 X-API-Key（或在管理界面「API 接入」里创建）")
+                    raise GatewayError(401, "unauthorized", "缺少 API Key：请在请求头带上 X-API-Key（或在管理界面「会话」页复制专属调用密钥）")
                 raise GatewayError(401, "unauthorized", "API Key 无效或已删除")
             return rec
 
@@ -214,7 +214,7 @@ def make_handler(gw, log, admin: bool):
             rec = gw.verify_key(plain)
             if rec is None and required:
                 if not plain.strip():
-                    raise GatewayError(401, "unauthorized", "缺少 API Key：请在请求头带上 X-API-Key（或在管理界面「API 接入」里创建）")
+                    raise GatewayError(401, "unauthorized", "缺少 API Key：请在请求头带上 X-API-Key（或在管理界面「会话」页复制专属调用密钥）")
                 raise GatewayError(401, "unauthorized", "API Key 无效或已删除")
             return rec
 
@@ -316,6 +316,8 @@ def make_handler(gw, log, admin: bool):
                 return self._json(200, {"ok": True, "accounts": gw.list_accounts()})
             if path == "/api/keys":
                 return self._json(200, {"ok": True, "keys": gw.list_keys()})
+            if path == "/api/sessions":
+                return self._json(200, {"ok": True, "sessions": gw.list_sessions()})
             if path == "/api/logs":
                 limit = 100
                 try:
@@ -324,7 +326,8 @@ def make_handler(gw, log, admin: bool):
                     limit = 100
                 account = (qs.get("account") or [""])[0]
                 status = (qs.get("status") or [""])[0]
-                return self._json(200, {"ok": True, "logs": gw.list_history(limit=limit, account=account, status=status)})
+                session = (qs.get("session") or [""])[0]
+                return self._json(200, {"ok": True, "logs": gw.list_history(limit=limit, account=account, status=status, session=session)})
             if path == "/api/settings":
                 return self._json(200, {"ok": True, "settings": gw.settings_view(), "api": gw.api_status})
             return self._json(404, {"ok": False, "code": "not_found", "error": "not found"})
@@ -361,6 +364,22 @@ def make_handler(gw, log, admin: bool):
             m = re.match(r"^/api/agent-keys/([A-Za-z0-9_\-]+)/revoke$", path)
             if m and method == "POST":
                 return self._json(200, gw.revoke_agent_key(m.group(1)))
+
+            # ---- 会话（接入方，每个会话一个专属 mgw_ 发信密钥） ----
+            if path == "/api/sessions" and method == "POST":
+                return self._json(200, {"ok": True, "item": gw.create_session(body)})
+
+            m = re.match(r"^/api/sessions/([A-Za-z0-9_\-]+)/rotate$", path)
+            if m and method == "POST":
+                return self._json(200, {"ok": True, "item": gw.rotate_session_key(m.group(1))})
+
+            m = re.match(r"^/api/sessions/([A-Za-z0-9_\-]+)/toggle$", path)
+            if m and method == "POST":
+                return self._json(200, {"ok": True, "item": gw.update_session(m.group(1), {"enabled": body.get("enabled")})})
+
+            m = re.match(r"^/api/sessions/([A-Za-z0-9_\-]+)$", path)
+            if m and method in ("POST", "PUT"):
+                return self._json(200, {"ok": True, "item": gw.update_session(m.group(1), body)})
 
             if path == "/api/accounts" and method == "POST":
                 item = gw.add_account(body)
@@ -465,6 +484,34 @@ def make_handler(gw, log, admin: bool):
                     self._agent_auth("accounts:write")
                     return self._json(200, gw.delete_account(m.group(1)))
 
+            # 会话：每个会话一个专属 mgw_ 发信密钥，统计与记录按会话归属
+            if sub == "sessions":
+                if method == "GET":
+                    self._agent_auth("sessions:read")
+                    return self._json(200, {"ok": True, "sessions": gw.list_sessions()})
+                if method == "POST":
+                    self._agent_auth("sessions:write")
+                    return self._json(200, {"ok": True, "item": gw.create_session(body)})
+
+            m = re.match(r"^sessions/([A-Za-z0-9_\-]+)/rotate$", sub)
+            if m and method == "POST":
+                self._agent_auth("sessions:write")
+                return self._json(200, {"ok": True, "item": gw.rotate_session_key(m.group(1))})
+
+            m = re.match(r"^sessions/([A-Za-z0-9_\-]+)/toggle$", sub)
+            if m and method == "POST":
+                self._agent_auth("sessions:write")
+                return self._json(200, {"ok": True, "item": gw.update_session(m.group(1), {"enabled": body.get("enabled")})})
+
+            m = re.match(r"^sessions/([A-Za-z0-9_\-]+)$", sub)
+            if m:
+                if method in ("POST", "PUT"):
+                    self._agent_auth("sessions:write")
+                    return self._json(200, {"ok": True, "item": gw.update_session(m.group(1), body)})
+                if method == "DELETE":
+                    self._agent_auth("sessions:write")
+                    return self._json(200, gw.delete_session(m.group(1)))
+
             if sub == "keys":
                 if method == "GET":
                     self._agent_auth("keys:read")
@@ -493,7 +540,8 @@ def make_handler(gw, log, admin: bool):
                     limit = 100
                 account = (qs.get("account") or [""])[0]
                 status = (qs.get("status") or [""])[0]
-                return self._json(200, {"ok": True, "logs": gw.list_history(limit=limit, account=account, status=status)})
+                session = (qs.get("session") or [""])[0]
+                return self._json(200, {"ok": True, "logs": gw.list_history(limit=limit, account=account, status=status, session=session)})
 
             if sub == "stats" and method == "GET":
                 self._agent_auth("logs:read")
@@ -521,6 +569,9 @@ def make_handler(gw, log, admin: bool):
             m = re.match(r"^/api/keys/([A-Za-z0-9_\-]+)$", path)
             if m:
                 return self._json(200, gw.delete_key(m.group(1)))
+            m = re.match(r"^/api/sessions/([A-Za-z0-9_\-]+)$", path)
+            if m:
+                return self._json(200, gw.delete_session(m.group(1)))
             return self._json(404, {"ok": False, "code": "not_found", "error": "not found"})
 
         def do_GET(self):

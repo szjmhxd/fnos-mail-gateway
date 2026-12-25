@@ -66,11 +66,13 @@ SETTINGS_DEFAULTS = {key: default for key, default, _ in SETTINGS_ORDER}
 # 临时高权限 Agent Key：权限范围（顺序即界面展示顺序）
 AGENT_SCOPES = [
     ("send", "发送邮件", "调用 /api/agent/send 或 /api/v1/send 发信（同样走自动均衡与失败切换）"),
+    ("sessions:read", "查看会话", "查看会话列表、各自专属的 mgw_ 发信密钥与发送统计（含密钥明文，便于复制给接入方）"),
+    ("sessions:write", "管理会话", "新建、修改、启停、删除会话，轮换会话的专属密钥（轮换后旧密钥立即失效）"),
     ("accounts:read", "查看发件账号", "查看邮箱账号列表、今日用量与状态（授权码不回传）"),
     ("accounts:write", "管理发件账号", "新增、修改、删除、停用邮箱账号，测试账号发信"),
-    ("keys:read", "查看调用密钥", "查看 mgw_ 调用密钥列表与统计（不含明文）"),
-    ("keys:write", "管理调用密钥", "创建、启停、删除 mgw_ 调用密钥（明文只在创建时返回一次）"),
-    ("logs:read", "查看发送记录", "查看发送历史、失败原因、统计与今日用量"),
+    ("keys:read", "查看旧版调用密钥", "查看旧版 mgw_ 调用密钥列表与统计（不含明文；新接入请用会话密钥）"),
+    ("keys:write", "管理旧版调用密钥", "创建、启停、删除旧版 mgw_ 调用密钥（明文只在创建时返回一次）"),
+    ("logs:read", "查看发送记录", "查看发送历史（可按会话筛选）、失败原因、统计与今日用量"),
     ("settings:read", "查看网关设置", "查看 API 端口、失败冷却、重试次数、对外地址等设置"),
     ("settings:write", "修改网关设置", "修改 API 端口、失败冷却、重试次数、对外地址等设置（立即生效）"),
 ]
@@ -81,6 +83,10 @@ AGENT_KEY_TTL_MIN = 1
 AGENT_KEY_TTL_MAX = 1440
 AGENT_KEY_RETENTION_DAYS = 30
 AGENT_KEY_PREFIX = "mgk_"
+
+# 会话（接入方）：每个会话一个专属 mgw_ 发信密钥，统计与发送记录按会话归属
+SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
+SESSION_ID_PREFIX = "c_"
 
 
 def agent_scopes_payload() -> list[dict]:
@@ -343,13 +349,16 @@ class Gateway:
         self.accounts_path = os.path.join(data_dir, "accounts.json")
         self.stats_path = os.path.join(data_dir, "stats.json")
         self.keys_path = os.path.join(data_dir, "api-keys.json")
+        self.sessions_path = os.path.join(data_dir, "sessions.json")
         self.agent_keys_path = os.path.join(data_dir, "agent-keys.json")
         self.history_path = os.path.join(data_dir, "history.jsonl")
         self._lock = threading.RLock()
         self._accounts: list[dict] = self._load_accounts()
         self._stats: dict = self._load_stats()
         self._keys: list[dict] = self._load_keys()
+        self._sessions: list[dict] = self._load_sessions()
         self._agent_keys: list[dict] = self._load_agent_keys()
+        self._migrate_keys_to_sessions()
         self._rr: dict[str, int] = {}  # 平滑加权轮询的当前权重（内存态，重启清零即可）
         self.api_status = {"running": False, "enabled": self.settings.bool("API_ENABLED", True),
                            "bind": self.settings.get("API_BIND", DEFAULT_API_BIND) or DEFAULT_API_BIND,
@@ -407,6 +416,80 @@ class Gateway:
         items = data.get("keys") if isinstance(data, dict) else None
         return [k for k in (items or []) if isinstance(k, dict) and k.get("id") and k.get("hash")]
 
+    def _load_sessions(self) -> list[dict]:
+        data = read_json(self.sessions_path, {"sessions": []})
+        items = data.get("sessions") if isinstance(data, dict) else None
+        out = []
+        for s in (items or []):
+            if isinstance(s, dict) and s.get("id") and s.get("name") and s.get("key_id"):
+                out.append(s)
+        return out
+
+    def _save_sessions(self) -> None:
+        atomic_write_json(self.sessions_path, {"sessions": self._sessions}, 0o600)
+
+    @staticmethod
+    def _slug_session_name(text: str, fallback: str = "session") -> str:
+        """把旧密钥名称转成合法的会话标识（只保留字母、数字、中划线、下划线）。"""
+        raw = str(text or "").strip()
+        slug = re.sub(r"[^A-Za-z0-9_-]+", "-", raw.replace(" ", "-")).strip("-_")
+        if not slug or not re.match(r"^[A-Za-z0-9]", slug):
+            return fallback
+        return slug[:40]
+
+    def _migrate_keys_to_sessions(self) -> None:
+        """v1.2.0 升级：把还没有归属会话的旧调用密钥自动迁成同名会话（密钥继续有效，不用改调用方）。"""
+        with self._lock:
+            bound = {s.get("key_id") for s in self._sessions}
+            changed = False
+            for rec in self._keys:
+                if rec["id"] in bound:
+                    continue
+                # 旧密钥只存过哈希，明文无法恢复（key 留空）；在「会话」页轮换后即可查看复制
+                self._sessions.append(self._build_session(rec, ""))
+                changed = True
+            if changed:
+                self._save_sessions()
+
+    def _build_session(self, key_rec: dict, plain: str, display_name: str = "") -> dict:
+        """为调用密钥记录构造一条会话（自动生成唯一会话标识），调用方负责 append + 保存。"""
+        base = self._slug_session_name(display_name or key_rec.get("name") or key_rec["id"])
+        used = {s.get("name") for s in self._sessions}
+        name = base
+        seq = 2
+        while name in used:
+            suffix = f"-{seq}"
+            name = base[: 40 - len(suffix)] + suffix
+            seq += 1
+        now = now_ts()
+        return {
+            "id": self._new_session_id(),
+            "name": name,
+            "display_name": _short_text(display_name or key_rec.get("name") or name, "会话名称", 60),
+            "remark": "",
+            "key_id": key_rec["id"],
+            "key": plain,
+            "enabled": bool(key_rec.get("enabled", True)),
+            "created_at": int(key_rec.get("created_at", 0) or now),
+            "updated_at": now,
+        }
+
+    def _new_session_id(self) -> str:
+        existing = {s.get("id") for s in self._sessions}
+        sid = SESSION_ID_PREFIX + secrets.token_hex(4)
+        while sid in existing:
+            sid = SESSION_ID_PREFIX + secrets.token_hex(4)
+        return sid
+
+    def _find_session(self, ref: str) -> dict | None:
+        ref = str(ref or "").strip()
+        if not ref:
+            return None
+        for s in self._sessions:
+            if s.get("id") == ref or s.get("name") == ref:
+                return s
+        return None
+
     def _save_agent_keys(self) -> None:
         atomic_write_json(self.agent_keys_path, {"keys": self._agent_keys}, 0o600)
 
@@ -426,7 +509,7 @@ class Gateway:
         st = table.get(key_id)
         if not isinstance(st, dict):
             st = table[key_id] = {}
-        for key in ("requests", "ok", "failed", "last_used_at"):
+        for key in ("requests", "ok", "failed", "today_ok", "today_failed", "last_used_at"):
             st.setdefault(key, 0)
         return st
 
@@ -437,6 +520,10 @@ class Gateway:
             for st in self._stats["accounts"].values():
                 st["today_ok"] = 0
                 st["today_fail"] = 0
+            for st in self._stats["keys"].values():
+                if isinstance(st, dict):
+                    st["today_ok"] = 0
+                    st["today_failed"] = 0
             self._stats["today_ok"] = 0
             self._stats["today_failed"] = 0
             self._save_stats()
@@ -619,27 +706,41 @@ class Gateway:
         with self._lock:
             return [self.public_key(k) for k in self._keys]
 
+    def _find_key(self, key_id: str) -> dict | None:
+        for rec in self._keys:
+            if rec.get("id") == key_id:
+                return rec
+        return None
+
+    def _new_key_record(self, name: str) -> tuple[dict, str]:
+        """生成一条调用密钥记录（只存哈希）与明文；调用方负责 append + 保存。"""
+        plain = "mgw_" + secrets.token_hex(16)
+        existing = {k["id"] for k in self._keys}
+        kid = "k_" + secrets.token_hex(4)
+        while kid in existing:
+            kid = "k_" + secrets.token_hex(4)
+        rec = {
+            "id": kid,
+            "name": name,
+            "prefix": plain[:10] + "…",
+            "hash": hashlib.sha256(plain.encode("utf-8")).hexdigest(),
+            "enabled": True,
+            "created_at": now_ts(),
+        }
+        return rec, plain
+
     def create_key(self, payload: dict) -> dict:
         if not isinstance(payload, dict):
             payload = {}
         with self._lock:
             name = _short_text(payload.get("name", ""), "密钥名称", 60) or "未命名密钥"
-            plain = "mgw_" + secrets.token_hex(16)
-            existing = {k["id"] for k in self._keys}
-            kid = "k_" + secrets.token_hex(4)
-            while kid in existing:
-                kid = "k_" + secrets.token_hex(4)
-            rec = {
-                "id": kid,
-                "name": name,
-                "prefix": plain[:10] + "…",
-                "hash": hashlib.sha256(plain.encode("utf-8")).hexdigest(),
-                "enabled": True,
-                "created_at": now_ts(),
-            }
+            rec, plain = self._new_key_record(name)
             self._keys.append(rec)
+            session = self._build_session(rec, plain)
+            self._sessions.append(session)
             self._save_keys()
-            self.log(f"新建调用密钥「{name}」({kid})，前缀 {rec['prefix']}")
+            self._save_sessions()
+            self.log(f"新建调用密钥「{name}」({rec['id']})，前缀 {rec['prefix']}，已归属会话「{session['display_name']}」({session['name']})")
             result = self.public_key(rec)
             result["key"] = plain  # 明文只在创建时返回一次
             return result
@@ -650,9 +751,11 @@ class Gateway:
                 if rec["id"] == key_id:
                     self._keys.remove(rec)
                     self._stats["keys"].pop(key_id, None)
+                    self._sessions = [s for s in self._sessions if s.get("key_id") != key_id]
                     self._save_keys()
                     self._save_stats()
-                    self.log(f"删除调用密钥「{rec.get('name', '')}」({key_id})")
+                    self._save_sessions()
+                    self.log(f"删除调用密钥「{rec.get('name', '')}」({key_id}) 及其会话")
                     return {"ok": True, "deleted": key_id}
         raise GatewayError(404, "key_not_found", "密钥不存在")
 
@@ -661,7 +764,12 @@ class Gateway:
             for rec in self._keys:
                 if rec["id"] == key_id:
                     rec["enabled"] = _as_bool(enabled, True)
+                    for sess in self._sessions:
+                        if sess.get("key_id") == key_id:
+                            sess["enabled"] = rec["enabled"]
+                            sess["updated_at"] = now_ts()
                     self._save_keys()
+                    self._save_sessions()
                     return {"ok": True, "item": self.public_key(rec)}
         raise GatewayError(404, "key_not_found", "密钥不存在")
 
@@ -675,6 +783,156 @@ class Gateway:
                 if rec.get("enabled", True) and hmac_compare(digest, rec.get("hash", "")):
                     return rec
         return None
+
+    # ------------------------- 会话（接入方，每个会话一个专属 mgw_ 密钥） -------------------------
+    def public_session(self, rec: dict, now: int | None = None) -> dict:
+        """对外展示的会话信息：含专属密钥明文（按需可复制），统计取自绑定的调用密钥记录。"""
+        key_id = rec.get("key_id", "")
+        key_rec = self._find_key(key_id)
+        st = self._stats["keys"].get(key_id, {})
+        plain = str(rec.get("key") or "")
+        return {
+            "id": rec["id"],
+            "name": rec.get("name", ""),
+            "display_name": rec.get("display_name") or rec.get("name", ""),
+            "remark": rec.get("remark", ""),
+            "enabled": bool(rec.get("enabled", True)),
+            "key_id": key_id,
+            "key_prefix": (key_rec or {}).get("prefix", ""),
+            "key": plain,
+            "key_available": bool(plain),
+            "created_at": int(rec.get("created_at", 0) or 0),
+            "updated_at": int(rec.get("updated_at", 0) or 0),
+            "stats": {
+                "requests": int(st.get("requests", 0) or 0),
+                "ok": int(st.get("ok", 0) or 0),
+                "failed": int(st.get("failed", 0) or 0),
+                "today_ok": int(st.get("today_ok", 0) or 0),
+                "today_failed": int(st.get("today_failed", 0) or 0),
+                "last_used_at": int(st.get("last_used_at", 0) or 0),
+            },
+        }
+
+    def list_sessions(self) -> list[dict]:
+        with self._lock:
+            self._roll_day()
+            items = [self.public_session(s) for s in self._sessions]
+        items.sort(key=lambda item: item.get("created_at", 0))
+        return items
+
+    def _validate_session_name(self, value, current_id: str = "") -> str:
+        name = _short_text(value, "会话标识", 40).strip()
+        if not SESSION_NAME_RE.match(name):
+            raise GatewayError(400, "bad_request", "会话标识只能由字母、数字、中划线和下划线组成（1~40 个字符，字母或数字开头）")
+        for s in self._sessions:
+            if s.get("name") == name and s.get("id") != current_id:
+                raise GatewayError(409, "session_exists", f"会话标识「{name}」已被占用，请换一个")
+        return name
+
+    def create_session(self, payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            payload = {}
+        with self._lock:
+            name = self._validate_session_name(payload.get("name", ""))
+            display_name = _short_text(payload.get("display_name", "") or name, "会话名称", 60) or name
+            remark = _short_text(payload.get("remark", ""), "备注", 200)
+            enabled = _as_bool(payload.get("enabled"), True)
+            now = now_ts()
+            rec, plain = self._new_key_record(name)
+            rec["enabled"] = enabled
+            self._keys.append(rec)
+            session = {
+                "id": self._new_session_id(),
+                "name": name,
+                "display_name": display_name,
+                "remark": remark,
+                "key_id": rec["id"],
+                "key": plain,
+                "enabled": enabled,
+                "created_at": now,
+                "updated_at": now,
+            }
+            self._sessions.append(session)
+            self._save_keys()
+            self._save_sessions()
+            self.log(f"新建会话「{display_name}」({name} / {session['id']})，专属密钥前缀 {rec['prefix']}")
+            return self.public_session(session, now)
+
+    def update_session(self, session_id: str, payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            payload = {}
+        with self._lock:
+            sess = self._find_session(session_id)
+            if sess is None:
+                raise GatewayError(404, "session_not_found", "会话不存在")
+            key_rec = self._find_key(sess.get("key_id", ""))
+            changes: list[str] = []
+            if "name" in payload and str(payload.get("name") or "").strip() != sess.get("name"):
+                new_name = self._validate_session_name(payload.get("name"), sess["id"])
+                sess["name"] = new_name
+                if key_rec is not None:
+                    key_rec["name"] = new_name
+                changes.append(f"标识→{new_name}")
+            if "display_name" in payload:
+                sess["display_name"] = _short_text(payload.get("display_name", ""), "会话名称", 60) or sess["name"]
+                changes.append("名称")
+            if "remark" in payload:
+                sess["remark"] = _short_text(payload.get("remark", ""), "备注", 200)
+                changes.append("备注")
+            if "enabled" in payload:
+                enabled = _as_bool(payload.get("enabled"), True)
+                sess["enabled"] = enabled
+                if key_rec is not None:
+                    key_rec["enabled"] = enabled
+                changes.append("启用" if enabled else "停用")
+            if key_rec is not None and key_rec.get("name") != sess["name"]:
+                key_rec["name"] = sess["name"]
+            sess["updated_at"] = now_ts()
+            self._save_keys()
+            self._save_sessions()
+            if changes:
+                self.log(f"更新会话「{sess.get('display_name')}」({sess['id']})：{'、'.join(changes)}")
+            return self.public_session(sess)
+
+    def rotate_session_key(self, session_id: str) -> dict:
+        """给会话换一个新的 mgw_ 密钥（记录 ID 不变，统计与历史继续累计），旧密钥立即失效。"""
+        with self._lock:
+            sess = self._find_session(session_id)
+            if sess is None:
+                raise GatewayError(404, "session_not_found", "会话不存在")
+            key_rec = self._find_key(sess.get("key_id", ""))
+            plain = "mgw_" + secrets.token_hex(16)
+            if key_rec is None:
+                key_rec, plain = self._new_key_record(sess["name"])
+                self._keys.append(key_rec)
+                sess["key_id"] = key_rec["id"]
+            else:
+                key_rec["hash"] = hashlib.sha256(plain.encode("utf-8")).hexdigest()
+                key_rec["prefix"] = plain[:10] + "…"
+                key_rec["name"] = sess["name"]
+            key_rec["enabled"] = bool(sess.get("enabled", True))
+            sess["key"] = plain
+            sess["updated_at"] = now_ts()
+            self._save_keys()
+            self._save_sessions()
+            self.log(f"轮换会话密钥「{sess.get('display_name')}」({session_id})，新前缀 {key_rec['prefix']}，旧密钥已失效")
+            return self.public_session(sess)
+
+    def delete_session(self, session_id: str) -> dict:
+        with self._lock:
+            sess = self._find_session(session_id)
+            if sess is None:
+                raise GatewayError(404, "session_not_found", "会话不存在")
+            self._sessions.remove(sess)
+            key_id = sess.get("key_id", "")
+            if key_id:
+                self._keys = [k for k in self._keys if k.get("id") != key_id]
+                self._stats["keys"].pop(key_id, None)
+                self._save_keys()
+                self._save_stats()
+            self._save_sessions()
+            self.log(f"删除会话「{sess.get('display_name')}」({session_id})，同时删除其专属密钥")
+            return {"ok": True, "deleted": session_id}
 
     # ------------------------- 临时高权限 Agent Key -------------------------
     def _find_agent_key(self, key_id: str) -> dict | None:
@@ -1159,6 +1417,7 @@ class Gateway:
                     ks = self._kstat(api_key["id"])
                     ks["requests"] = int(ks.get("requests", 0)) + 1
                     ks["ok" if success else "failed"] = int(ks.get("ok" if success else "failed", 0)) + 1
+                    ks["today_ok" if success else "today_failed"] = int(ks.get("today_ok" if success else "today_failed", 0)) + 1
                     ks["last_used_at"] = now_ts()
             self._save_stats()
 
@@ -1166,6 +1425,17 @@ class Gateway:
         if last_account is None and attempts:
             last_account = {"id": attempts[-1]["account_id"], "name": attempts[-1]["account_name"], "email": attempts[-1]["account_email"]}
         last_account = last_account or {"id": "", "name": "", "email": ""}
+        api_key_info = None
+        session_info = None
+        if api_key:
+            api_key_info = dict({"id": api_key["id"], "name": api_key.get("name", "")},
+                                **({"kind": "agent"} if api_key.get("kind") == "agent" else {}))
+            if api_key.get("kind") != "agent":
+                with self._lock:
+                    for s in self._sessions:
+                        if s.get("key_id") == api_key["id"]:
+                            session_info = {"id": s["id"], "name": s.get("name", ""), "display_name": s.get("display_name") or s.get("name", "")}
+                            break
         record = {
             "id": request_id,
             "ts": now_ts(),
@@ -1186,8 +1456,8 @@ class Gateway:
             "error": "" if success else ((last_attempt or {}).get("error") or self._empty_pool_message(reasons)["message"]),
             "attempts": attempts,
             "duration_ms": duration_ms,
-            "api_key": (dict({"id": api_key["id"], "name": api_key.get("name", "")},
-                             **({"kind": "agent"} if api_key.get("kind") == "agent" else {})) if api_key else None),
+            "api_key": api_key_info,
+            "session": session_info,
         }
         self._append_history(record)
 
@@ -1255,7 +1525,7 @@ class Gateway:
         except OSError:
             pass
 
-    def list_history(self, limit: int = 100, account: str = "", status: str = "") -> list[dict]:
+    def list_history(self, limit: int = 100, account: str = "", status: str = "", session: str = "") -> list[dict]:
         limit = max(1, min(1000, int(limit or 100)))
         try:
             with open(self.history_path, "r", encoding="utf-8", errors="replace") as fh:
@@ -1265,6 +1535,14 @@ class Gateway:
         out: list[dict] = []
         account = (account or "").strip().lower()
         status = (status or "").strip().lower()
+        session = (session or "").strip()
+        sess_key = None
+        if session:
+            with self._lock:
+                srec = self._find_session(session)
+            if srec is None:
+                return []
+            sess_key = srec.get("key_id", "")
         for raw in reversed(lines):
             raw = raw.strip()
             if not raw:
@@ -1275,6 +1553,11 @@ class Gateway:
                 continue
             if status and str(rec.get("status", "")).lower() != status:
                 continue
+            if session:
+                rec_key = str((rec.get("api_key") or {}).get("id") or "")
+                rec_sess = str((rec.get("session") or {}).get("id") or "")
+                if rec_key != sess_key and not (rec_sess and rec_sess == session):
+                    continue
             if account:
                 ids = [(rec.get("account_id") or "").lower(), (rec.get("account_email") or "").lower(), (rec.get("account_name") or "").lower()]
                 tried_ids = [str((a or {}).get("account_id", "")).lower() for a in rec.get("attempts") or []]
@@ -1353,6 +1636,7 @@ class Gateway:
             self._roll_day()
             accounts = [self.public_account(a) for a in self._accounts]
             keys = [self.public_key(k) for k in self._keys]
+            sessions = [self.public_session(s) for s in self._sessions]
             totals = self._stats["totals"]
             enabled = [a for a in accounts if a["enabled"]]
             ready = [a for a in enabled if a["status"] == "ready"]
@@ -1381,11 +1665,14 @@ class Gateway:
                     "ok": int(totals.get("ok", 0)),
                     "failed": int(totals.get("failed", 0)),
                     "keys": len(keys),
+                    "sessions": len(sessions),
+                    "sessions_enabled": len([s for s in sessions if s["enabled"]]),
                     "known_remaining": sum((a["stats"]["remaining"] or 0) for a in known),
                     "has_known_limits": bool(known),
                 },
                 "accounts": accounts,
                 "keys": keys,
+                "sessions": sessions,
                 "recent": self.list_history(limit=20),
             }
 
