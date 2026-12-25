@@ -4,7 +4,8 @@
 
 - 想从**指定邮箱**发？`from` 传邮箱地址 / 账号 ID / 账号名称。
 - 不指定？**自动均衡**：填了「每日额度」的账号按今日**剩余额度加权**（额度多的多发、少的少发）；没填额度的账号按已知额度账号的平均剩余参与；全都没填就**严格交替轮询**。发送失败自动**冷却**该账号并换下一个，最多尝试 `MAX_ATTEMPTS` 个。
-- 每个授权码（账号）和每个调用密钥都有**请求数 / 成功 / 失败 / 最近错误 / 最近使用时间**统计；另有发送历史（可按账号、成功/失败筛选）。
+- **每个接入方（会话）一个专属密钥**：BetterGI、Epic 领取、Webhook Hub 里的一个会话……都建一个「会话」，同一个会话下的多个脚本 / 定时任务共用一个 `mgw_` 密钥；每个会话都有**请求数 / 今日成功失败 / 累计成功失败 / 成功率 / 最近使用时间**统计，发送记录可按会话筛选，密钥可复制、轮换（旧密钥立即失效）、停用。
+- 每个授权码（账号）和每个会话也都有**请求数 / 成功 / 失败 / 最近错误 / 最近使用时间**统计；另有发送历史（可按账号、成功/失败、会话筛选）。
 - 纯 Python 3 标准库，**不依赖 Docker、不打包数据库**；管理界面接入**飞牛统一网关**（只走 Unix Socket，管理界面不占 TCP 端口、不需要访问令牌或密码），从飞牛桌面图标在飞牛 Web 弹窗打开，工具栏「独立页面」可在浏览器新标签页独立打开并复用飞牛登录态。
 
 > 一句话：它是「**邮箱授权码风格的 API**」——把一堆授权码收进 NAS，然后用一条带密钥的 HTTP 接口代替它们。
@@ -14,13 +15,14 @@
 ## 功能特性
 
 - **授权码池**：每个账号保存名称、发件邮箱、SMTP 服务器 / 端口 / 加密方式（SSL / STARTTLS / 不加密）、授权码、发件人显示名、每日额度、启用开关、备注。支持 **测试发送**（真实走一次 SMTP）；授权码过期时在「编辑」里粘贴新的即可，账号 ID 与统计不变。
-- **给 Agent 的临时高权限 Key（1.1.0 新增，参考 [webhook-hub](https://github.com/szjmhxd/webhook-hub) 的临时 Key 设计）**：在「接入」页生成形如 `mgk_<8位ID>_<随机串>` 的临时 Key，填写用途 / 领取人、有效期（1~1440 分钟，默认 60）并勾选权限范围（`send`、`accounts:read/write`、`keys:read/write`、`logs:read`、`settings:read/write`）。完整明文只在生成时显示一次，库里只存 SHA-256；过期或被吊销立即失效（401 `agent_key_expired` / `agent_key_revoked`），缺权限返回 403 `forbidden`。列表展示生效中 / 已过期 / 已吊销、剩余时间、请求与成功 / 失败统计，可两步确认吊销；过期或吊销超过 30 天的记录在下次生成时自动清理。Agent 可拿它调用 `/api/agent/*` 管理账号、调用密钥、查看日志统计与读改设置，但**不能**管理临时 Key 本身（防止提权）。
+- **会话（接入方，1.2.0 新增，页面逻辑参考 [webhook-hub](https://github.com/szjmhxd/webhook-hub) 的「会话」）**：一个会话 = 一个接入方（如 BetterGI、Epic 免费游戏领取、Webhook Hub 里的某个会话），会话标识形如 `bettergi`（字母 / 数字 / 中划线 / 下划线，1~40 字符），可填显示名称与备注。新建会话即生成一把专属 `mgw_` 密钥：明文保存在 `sessions.json`（0600），可在「会话」页随时复制；**轮换**会换新密钥（会话 ID、统计与历史继续累计）并让旧密钥立即失效；**停用**会话等同于停用它的密钥（停用 / 轮换 / 删除后的旧密钥再调用发信接口返回 401 `unauthorized`）；**删除**会话会连同密钥一起删除。同一会话下的多个脚本 / 定时任务共用一个密钥，请求统计（今日成功 / 失败、累计成功 / 失败、成功率、最近使用）与发信记录都归到该会话下。「记录」页可按会话筛选；「接入」页不再单独管理密钥列表，而是引导到「会话」页复制密钥。升级到 1.2.0 时，已有但没有会话归属的旧调用密钥会**自动迁移**成同名标识的会话（旧密钥继续有效，但库里只有哈希，界面上只显示前缀 `mgw_xxxx…` 并提示「轮换密钥」后才有可复制的新密钥）。
+- **给 Agent 的临时高权限 Key（1.1.0 新增，参考 [webhook-hub](https://github.com/szjmhxd/webhook-hub) 的临时 Key 设计）**：在「接入」页生成形如 `mgk_<8位ID>_<随机串>` 的临时 Key，填写用途 / 领取人、有效期（1~1440 分钟，默认 60）并勾选权限范围（`send`、`sessions:read/write`、`accounts:read/write`、`keys:read/write`、`logs:read`、`settings:read/write`）。完整明文只在生成时显示一次，库里只存 SHA-256；过期或被吊销立即失效（401 `agent_key_expired` / `agent_key_revoked`），缺权限返回 403 `forbidden`。列表展示生效中 / 已过期 / 已吊销、剩余时间、请求与成功 / 失败统计，可两步确认吊销；过期或吊销超过 30 天的记录在下次生成时自动清理。Agent 可拿它调用 `/api/agent/*` 管理账号、调用密钥、查看日志统计与读改设置，但**不能**管理临时 Key 本身（防止提权）。
 - **两种发信模式**
   - **自动均衡**（不传 `from`）：平滑加权轮询（Smooth Weighted Round-Robin）。权重 = 今日剩余额度；未知额度的账号权重 = 已知额度账号的平均剩余；全部未知时权重都为 1 → 等价于严格交替轮询。只会选「启用、不在冷却、未超今日额度」的账号。
   - **指定邮箱**（传 `from`）：只用该账号发送，忽略额度与冷却，失败不切换（方便你知道到底是谁的问题）。
 - **失败切换与冷却**：自动模式下某账号 SMTP 失败（连接失败 / 认证失败 / 超时）会记入统计、进入冷却（默认 5 分钟，可设 0 关闭）并立即换下一个账号；全部失败返回 502 并带每个账号的失败原因（`attempts`）。所有账号今日额度用完返回 429（每日 0 点按 `Asia/Shanghai` 自动重置当日计数）；全部在冷却返回 503。
 - **统计**：按授权码统计（今日成功 / 今日失败 / 剩余额度 / 累计请求 / 成功 / 失败 / 成功率 / 最近使用 / 最近错误 / 连续失败 / 冷却截止）；按调用密钥统计（请求 / 成功 / 失败 / 最近使用）；总计（今日成功 / 今日失败 / 累计请求 / 成功 / 失败 / 已知剩余额度）。发送历史最多保留 5000 行（超 4 MB 自动轮转裁剪）。
-- **调用密钥**：`mgw_` + 32 位十六进制；服务端只保存 SHA-256，明文只在创建时显示一次；可启停、删除；请求头 `X-API-Key` 或 `Authorization: Bearer`。
+- **调用密钥**：`mgw_` + 32 位十六进制；服务端按 SHA-256 校验，1.2.0 起每把密钥归属一个**会话**（接入方）来管理：会话页可复制明文、轮换、启停、删除；请求头 `X-API-Key` 或 `Authorization: Bearer`。发信请求实际使用的会话会记进发送历史（`session` 字段）。
 - **邮件能力**：纯文本 `text` + HTML `html`（同时给则生成 multipart/alternative）、多收件人 `to` / `cc` / `bcc`（字符串、逗号分隔或数组，总数 ≤ 50）、附件 `attachments`（Base64，也接受 `data:...;base64,` 前缀，总大小 ≤ 10 MB）、`from_name` 发件人显示名、UTF-8 主题 / 文件名自动 RFC 2047 编码。SMTP 超时 20 秒，每次尝试独立连接。
 - **管理界面（Apple HIG 风格）**：系统字体栈、语义色、浅色 / 深色跟随系统、≥900px 左侧边栏、窄屏底部标签栏、44px 触控热区；对比度经 `apple-design/scripts/contrast.mjs` 校验（浅色 / 深色全部 ≥ 4.5:1），不加载任何外链字体 / 脚本 / 图片。
 - **两种访问方式**
@@ -41,10 +43,14 @@
 | 概览 · 浅色 | 概览 · 深色 |
 | --- | --- |
 | ![概览-浅色](docs/screenshots/overview-desktop-light.png) | ![概览-深色](docs/screenshots/overview-desktop-dark.png) |
+| **会话（接入方与专属发信密钥，1.2.0）** | **会话 · 深色** |
+| ![会话](docs/screenshots/sessions-desktop-light.png) | ![会话-深色](docs/screenshots/sessions-desktop-dark.png) |
+| **新建会话** | **手机宽度** |
+| ![新建会话](docs/screenshots/session-sheet-desktop-light.png) | ![手机宽度-会话](docs/screenshots/sessions-mobile-light.png) |
 | **账号（发件池）** | **添加邮箱账号** |
 | ![账号](docs/screenshots/accounts-desktop-light.png) | ![添加账号](docs/screenshots/account-sheet.png) |
-| **记录（按状态 / 账号筛选）** | **接入（API 说明与调用密钥）** |
-| ![记录](docs/screenshots/logs-failed-desktop-light.png) | ![接入](docs/screenshots/api-desktop-light.png) |
+| **记录（按会话筛选）** | **接入（API 说明，密钥改在「会话」页）** |
+| ![记录-按会话筛选](docs/screenshots/logs-session-desktop-light.png) | ![接入](docs/screenshots/api-desktop-light.png) |
 | **设置（端口、均衡与快速发信测试）** | **手机宽度** |
 | ![设置](docs/screenshots/settings-desktop-light.png) | ![手机宽度](docs/screenshots/overview-mobile-light.png) ![手机宽度-账号](docs/screenshots/accounts-mobile-light.png) |
 
@@ -60,8 +66,9 @@
 | --- | --- |
 | **概览** | 今日成功 / 失败、可用账号、已知剩余额度、累计请求；发信 API 与管理界面接入状态；各账号就绪 / 冷却中 / 今日额度已用完 / 已停用状态与今日用量进度条；最近 8 条发送结果 |
 | **账号** | 账号卡片（授权码是否已保存、今日用量进度、累计成功 / 失败 / 成功率 / 最近使用、最近错误）；添加 / 编辑（弹层表单，保存按钮固定在底部）、启用开关、**测试发送**（填收件人真实发一封）、两步确认删除 |
-| **记录** | 全部 / 成功 / 失败分段筛选 + 按账号下拉筛选；每条显示主题、时间、脱敏后的发件人 → 收件人、耗时、结果；失败原因红字展示；「自动均衡 · 尝试了 N 个账号」提示；「加载更多」最多到 1000 条 |
-| **接入** | 发信接口地址与运行状态、两种发信方式说明、自动均衡 / 指定邮箱两条可一键复制的 `curl` 示例、请求字段表、响应示例与错误码说明；调用密钥列表（前缀、请求 / 成功 / 失败、最近使用）与新建密钥（明文只显示一次，可复制）；**临时高权限 Key**：给 Agent 用的 `mgk_` 临时 Key（用途 / 领取人、有效期、权限范围勾选、明文只显示一次、状态与吊销、调用示例） |
+| **会话**（1.2.0） | 接入方列表：头像首字母、显示名称、启用 / 已停用徽章、会话标识、创建时间与备注；专属 `mgw_` 密钥行（可一键**复制密钥**；从旧版本迁移、只存过哈希的会话显示前缀 `mgw_xxxx…` 并提示轮换）；今日成功 / 失败、累计成功 / 失败、成功率、最近使用；操作：查看记录（跳到记录页并只显示该会话）、编辑（标识 / 名称 / 备注 / 启用）、轮换密钥（两步确认，旧密钥立即失效）、启用开关、删除（两步确认，连同密钥一起删除）；右上角「新建会话」弹层（标识、显示名称、备注、启用开关，新建即生成密钥） |
+| **记录** | 全部 / 成功 / 失败分段筛选 + 按账号下拉筛选 + **按会话下拉筛选**；每条显示主题、时间、脱敏后的发件人 → 收件人、耗时、结果，以及所属会话（`· 会话 BetterGI`）；失败原因红字展示；「自动均衡 · 尝试了 N 个账号」提示；「加载更多」最多到 1000 条 |
+| **接入** | 发信接口地址与运行状态、两种发信方式说明、自动均衡 / 指定邮箱两条可一键复制的 `curl` 示例、请求字段表、响应示例与错误码说明；**发信密钥按会话管理**卡片（引导到「会话」页复制专属密钥，不再单独列密钥）；**临时高权限 Key**：给 Agent 用的 `mgk_` 临时 Key（用途 / 领取人、有效期、权限范围勾选、明文只显示一次、状态与吊销、调用示例） |
 | **设置** | 独立 API 端口开关 / 监听地址 / 端口 / 对外访问地址；失败冷却分钟数与单次最多尝试账号数；保存后立即生效（端口会热重启）；**快速发信测试**（可选自动均衡或指定账号） |
 
 ## 安装与首次使用
@@ -178,11 +185,21 @@ curl -X POST "http://100.100.10.77:18765/api/v1/send" \
 
 | 接口 | 鉴权 | 说明 |
 | --- | --- | --- |
-| `GET /api/health` | 否 | `{ "ok": true, "app": "mail-gateway", "version": "1.1.0" }` |
+| `GET /api/health` | 否 | `{ "ok": true, "app": "mail-gateway", "version": "1.2.0" }` |
 | `GET /api/v1/accounts` | 独立端口需 Key | 账号列表（不含授权码）与当前统计日；`mgk_` 需 `accounts:read` |
 | `GET /api/v1/stats` | 独立端口需 Key | 总计、按账号统计、按密钥统计、已知剩余额度；`mgk_` 需 `logs:read` |
 
-管理接口（仅飞牛网关 / `--web` 预览可见，界面自己在用）：`GET /api/overview`、`GET|POST /api/accounts`、`POST|PUT|DELETE /api/accounts/<id>`、`POST /api/accounts/<id>/test`、`GET|POST /api/keys`、`POST /api/keys/<id>/toggle`、`DELETE /api/keys/<id>`、`GET /api/logs?limit=&account=&status=`、`GET|POST /api/settings`、`POST /api/actions/send`、`GET|POST /api/agent-keys`、`POST /api/agent-keys/<id>/revoke`。
+管理接口（仅飞牛网关 / `--web` 预览可见，界面自己在用）：`GET /api/overview`、`GET|POST /api/accounts`、`POST|PUT|DELETE /api/accounts/<id>`、`POST /api/accounts/<id>/test`、`GET|POST /api/sessions`、`POST|PUT /api/sessions/<id>`、`POST /api/sessions/<id>/toggle`、`POST /api/sessions/<id>/rotate`、`DELETE /api/sessions/<id>`、`GET|POST /api/keys`（旧版调用密钥接口，新建时会自动建一个同名会话）、`POST /api/keys/<id>/toggle`、`DELETE /api/keys/<id>`、`GET /api/logs?limit=&account=&status=&session=`、`GET|POST /api/settings`、`POST /api/actions/send`、`GET|POST /api/agent-keys`、`POST /api/agent-keys/<id>/revoke`。
+
+**会话接口（v1.2.0）**
+
+- `GET /api/sessions` → `{ok, sessions: [...]}`；每个会话含 `id`（`c_xxxxxxxx`）、`name`（会话标识，如 `bettergi`）、`display_name`、`remark`、`enabled`、`key_id`、`key_prefix`、`key`（专属 `mgw_` 明文，旧版迁移来的为空串）、`key_available`、`created_at`、`updated_at`、`stats{requests, ok, failed, today_ok, today_failed, last_used_at}`。
+- `POST /api/sessions` body `{name, display_name?, remark?, enabled?}` → `{ok, item}`（`item.key` 即新生成的专属密钥）；`name` 必须匹配 `^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$`，重名返回 409 `session_exists`。
+- `POST|PUT /api/sessions/<id>`（`<id>` 可用会话 ID 或会话标识）body 可含 `name` / `display_name` / `remark` / `enabled`（改 `name` 会同步改名绑定的调用密钥记录，统计与历史不受影响）。
+- `POST /api/sessions/<id>/toggle` body `{enabled}`；`POST /api/sessions/<id>/rotate` 生成新密钥（记录 ID 不变，旧密钥立即失效）；`DELETE /api/sessions/<id>` 连同专属密钥与统计一起删除。
+- `GET /api/logs?session=<会话 ID 或标识>` 只返回该会话的记录；会话不存在时返回空数组。
+
+**旧版调用密钥自动迁移**：首次以 1.2.0 启动时，`api-keys.json` 里还没有归属会话的密钥会各自生成一个同名标识的会话（名称里的空格等非法字符替换成 `-`，重名加 `-2` 后缀），`key_available=false`、`key` 为空，`display_name` 与启停状态沿用旧密钥名称与状态。旧密钥**继续有效**，调用方无需改动；但因为旧版只存了哈希，界面上只显示前缀，需要「轮换密钥」后才有可复制的新明文（轮换后旧明文立即失效，调用方要换成新密钥）。
 
 ### 临时高权限 API（`/api/agent/*`，给 Agent 用）
 
@@ -197,11 +214,17 @@ curl -X POST "http://100.100.10.77:18765/api/v1/send" \
 | `POST|PUT /api/agent/accounts/<id>` | `accounts:write` | 修改账号（授权码留空表示不修改） |
 | `DELETE /api/agent/accounts/<id>` | `accounts:write` | 删除账号 |
 | `POST /api/agent/accounts/<id>/test` | `accounts:write` | 用指定账号真实发一封测试邮件 |
-| `GET /api/agent/keys` | `keys:read` | `mgw_` 调用密钥列表与统计（不含明文） |
-| `POST /api/agent/keys` | `keys:write` | 新建 `mgw_` 调用密钥（明文只在创建响应里返回一次） |
-| `POST /api/agent/keys/<id>/toggle` | `keys:write` | 启用 / 停用调用密钥 |
-| `DELETE /api/agent/keys/<id>` | `keys:write` | 删除调用密钥 |
-| `GET /api/agent/logs?limit=&account=&status=` | `logs:read` | 发送历史 |
+| `GET /api/agent/sessions` | `sessions:read` | 会话（接入方）列表、专属密钥明文与统计（`sessions:read` 能看到并复制 `mgw_` 密钥，按需授予） |
+| `POST /api/agent/sessions` | `sessions:write` | 新建会话（同时生成专属 `mgw_` 密钥，响应里返回明文） |
+| `POST|PUT /api/agent/sessions/<id>` | `sessions:write` | 修改会话（`name` / `display_name` / `remark` / `enabled`） |
+| `POST /api/agent/sessions/<id>/toggle` | `sessions:write` | 启用 / 停用会话（等同启停其密钥） |
+| `POST /api/agent/sessions/<id>/rotate` | `sessions:write` | 轮换会话密钥（旧密钥立即失效，响应返回新明文） |
+| `DELETE /api/agent/sessions/<id>` | `sessions:write` | 删除会话及其专属密钥 |
+| `GET /api/agent/keys` | `keys:read` | 旧版 `mgw_` 调用密钥列表与统计（不含明文） |
+| `POST /api/agent/keys` | `keys:write` | 旧版：新建 `mgw_` 调用密钥（同时自动建同名会话，明文只在创建响应里返回一次） |
+| `POST /api/agent/keys/<id>/toggle` | `keys:write` | 启用 / 停用调用密钥（同步启停其会话） |
+| `DELETE /api/agent/keys/<id>` | `keys:write` | 删除调用密钥（同步删除其会话） |
+| `GET /api/agent/logs?limit=&account=&status=&session=` | `logs:read` | 发送历史（`session` 为会话 ID 或会话标识，可用于按会话筛选） |
 | `GET /api/agent/stats` | `logs:read` | 汇总、按账号、按调用密钥统计 |
 | `GET /api/agent/settings` | `settings:read` | 网关设置与 API 端口状态 |
 | `POST /api/agent/settings` | `settings:write` | 修改设置（端口变更会立即热重启独立 API 端口） |
@@ -234,8 +257,9 @@ curl -X POST "http://100.100.10.77:18765/api/agent/send" \
 | `mail-gateway.env` | 配置：`API_ENABLED=1`、`API_BIND=0.0.0.0`、`API_PORT=18765`、`COOLDOWN_MINUTES=5`、`MAX_ATTEMPTS=3`、`PUBLIC_URL=`（留空自动用访问域名 + 端口）。界面「设置」保存时同步写回并热生效；手动编辑后需重启应用 |
 | `accounts.json` | 发件账号（含 SMTP 授权码原文，权限 600） |
 | `api-keys.json` | 调用密钥（仅 `sha256` 哈希 + 前缀，权限 600） |
+| `sessions.json` | 会话（接入方）：会话标识 / 显示名 / 备注 / 绑定的 `key_id` / **专属 `mgw_` 密钥明文**（用于在会话页复制，旧版迁移来的为空）/ 启停状态（权限 600，1.2.0 新增） |
 | `agent-keys.json` | 临时高权限 Agent Key（仅 `sha256` 哈希 + 前缀、权限范围、创建 / 过期 / 吊销时间与请求统计，权限 600） |
-| `stats.json` | 统计（含当日日期、各账号 / 各密钥计数、冷却截止时间） |
+| `stats.json` | 统计（含当日日期、各账号 / 各密钥（按会话）计数与今日成功 / 失败、冷却截止时间） |
 | `history.jsonl` | 发送历史（每行一条 JSON；最多 5000 行，文件超过 4 MB 时裁剪旧记录） |
 | `logs/mail-gateway.log`、`logs/lifecycle.log` | 运行日志与启停日志 |
 
@@ -257,8 +281,8 @@ python3 /var/apps/mail-gateway/target/mail_gateway.py --data-dir /tmp/mgw --web 
 ## 安全说明（请务必阅读）
 
 - **SMTP 授权码以原文保存在 `accounts.json`（0600，仅 root 可读）**：服务登录 SMTP 需要原文，无法只存哈希；请限制 NAS 的 SSH / 文件访问权限，不要把数据目录同步到公共位置。界面与接口永远不会回传授权码。
-- **调用密钥只存 SHA-256**，明文只在创建时显示一次；泄露后删除并重建即可。
-- **临时高权限 Key（`mgk_`）权限很大**（可增删账号、增删调用密钥、改设置）：只发给需要临时维护的 Agent，按最小权限勾选 scope、有效期尽量短（默认 60 分钟，最长 24 小时），用完可在列表里吊销或等它过期；不要写进仓库、聊天记录或日志，也不要暴露到公网。
+- **会话密钥（`mgw_`）明文保存在 `sessions.json`（0600，仅 root 可读）**：1.2.0 起为了让「会话」页能随时复制密钥，专属密钥明文与会话记录存在一起；`api-keys.json` 仍只存 SHA-256 用于校验。会话页仅经飞牛统一网关（需飞牛登录态）访问，接口不会在日志里打印明文；拿到会话明文等同于拿到发信权限，泄露后在会话页「轮换密钥」即可让旧密钥立即失效。
+- **临时高权限 Key（`mgk_`）权限很大**（可增删账号、增删会话与密钥、改设置）：只发给需要临时维护的 Agent，按最小权限勾选 scope、有效期尽量短（默认 60 分钟，最长 24 小时），用完可在列表里吊销或等它过期；不要写进仓库、聊天记录或日志，也不要暴露到公网。`sessions:read` 可看到会话的 `mgw_` 密钥明文，按需授予。
 - **独立 API 端口（18765）是明文 HTTP**，`X-API-Key` 会以明文经过网络：只建议在局域网 / Tailscale / WireGuard 等可信网络内使用，**不要直接映射到公网**；可把 `API_BIND` 改成 `127.0.0.1`（只允许本机）或在「设置」里关闭该端口，改走飞牛统一网关（由飞牛校验登录态）。
 - 管理界面经飞牛统一网关访问，没有额外密码；能登录飞牛同一用户体系的人都能打开（与摄像头回放台 / 飞牛小管家一致）。
 - 本应用只做「按你配置的授权码通过该邮箱的官方 SMTP 发信」，不会绕过邮箱自身的频率与额度限制；请合理填写每日额度，避免账号被服务商风控。
@@ -266,7 +290,7 @@ python3 /var/apps/mail-gateway/target/mail_gateway.py --data-dir /tmp/mgw --web 
 ## 从源码构建与测试
 
 ```bash
-# 1. 单元测试（37 个，纯标准库，不需网络；FakeSMTP 替代真实 SMTP）
+# 1. 单元测试（43 个，纯标准库，不需网络；FakeSMTP 替代真实 SMTP）
 python -W ignore -m unittest discover -s tests
 
 # 2. 前端语法检查 + 对比度校验（Apple HIG）
@@ -275,7 +299,7 @@ node C:/Users/szjm/.agents/skills/apple-design/scripts/contrast.mjs vendor/app/u
 
 # 3. 打包 fpk（输出 dist/mail-gateway_<版本>_all.fpk 与 dist/SHA256SUMS.txt）
 node scripts/build-fpk.mjs
-node scripts/build-fpk.mjs --version 1.1.0 --platform all
+node scripts/build-fpk.mjs --version 1.2.0 --platform all
 
 # 4. 重新生成图标（需要 ffmpeg）
 FFMPEG=/path/to/ffmpeg python scripts/make_icons.py
@@ -294,7 +318,7 @@ FFMPEG=/path/to/ffmpeg python scripts/make_icons.py
 | [knadh/smtppool](https://github.com/knadh/smtppool) | MIT | SMTP 连接池的工程实践（连接复用 / 超时 / 错误分类思路）；本项目为每次尝试新建短连接（单次请求量小、更简单可靠） |
 | [szjmhxd/xiaomi-camera-viewer](https://github.com/szjmhxd/xiaomi-camera-viewer)、[szjmhxd/fnos-port-manager](https://github.com/szjmhxd/fnos-port-manager) | — | 飞牛 fpk 的打包结构、飞牛统一网关（`app.sock` + `gatewayPrefix` + iframe）接入方式、桌面弹窗与「独立页面打开」方式、Apple HIG 风格界面基座 |
 | [szjmhxd/epic-claimer-fpk](https://github.com/szjmhxd/epic-claimer-fpk/releases/tag/v1.3.0) | — | v1.0.1 修复「桌面弹窗打开无样式」的做法：服务端注入 `<base href="/<前缀>/">`、`cmd/main` 导出 `*_BASE_PATH`、CSP `base-uri 'self'`、静态资源 404 记 WARN 日志、独立页面按钮用网关绝对地址 |
-| [szjmhxd/webhook-hub](https://github.com/szjmhxd/webhook-hub) | — | v1.1.0「给 Agent 的临时高权限 Key」的设计参考：`/admin/agent-keys` 页的「用途 / 领取人 + 有效期（分钟）+ 权限范围勾选 + 明文只生成时展示一次 + 已生成列表（已过期状态）」交互，以及 `/api/agent/*` + scope 校验、`X-API-Key` / `Authorization: Bearer` 鉴权的接入约定 |
+| [szjmhxd/webhook-hub](https://github.com/szjmhxd/webhook-hub) | — | v1.1.0「给 Agent 的临时高权限 Key」的设计参考：`/admin/agent-keys` 页的「用途 / 领取人 + 有效期（分钟）+ 权限范围勾选 + 明文只生成时展示一次 + 已生成列表（已过期状态）」交互，以及 `/api/agent/*` + scope 校验、`X-API-Key` / `Authorization: Bearer` 鉴权的接入约定；v1.2.0「会话（接入方）」页面逻辑的参考：以会话为主功能、每个会话一把专属密钥（可复制 / 轮换 / 停用）、卡片式列表 + 统计 + 记录按会话筛选 |
 
 ## 目录结构
 
@@ -315,7 +339,7 @@ mail-gateway/
 │   ├── build-fpk.mjs            # 零依赖 fpk 打包器
 │   ├── make_icons.py            # ffmpeg 缩放图标
 │   ├── icon_source.svg / .png   # 图标源图（1024×1024 透明底）
-├── tests/test_core.py           # 37 个 unittest
+├── tests/test_core.py           # 43 个 unittest
 ├── docs/screenshots/            # README 界面截图
 ├── AGENTS.md                    # 开发约定
 └── LICENSE                      # MIT
@@ -323,6 +347,7 @@ mail-gateway/
 
 ## 更新记录
 
+- **1.2.0**（2026-12-26）· 新增「会话（接入方）」：每个会话（如 BetterGI、Epic 免费游戏领取、Webhook Hub 的一个会话）一个专属 `mgw_` 发信密钥，同一会话下的多个脚本 / 定时任务共用一个；「会话」页可新建 / 编辑 / 复制密钥 / 轮换（旧密钥立即失效）/ 启停 / 删除，卡片展示今日成功失败、累计成功失败、成功率与最近使用；「记录」页可按会话筛选，每条记录带所属会话；「接入」页改为引导到「会话」页复制密钥；临时高权限 Key 新增 `sessions:read` / `sessions:write` 权限与 `/api/agent/sessions*` 接口，`/api/agent/logs` 支持 `session` 参数；`/api/overview` 增加 `sessions` 列表与 `summary.sessions`；每天 0 点同时清零会话的今日成功 / 失败计数。升级时已有调用密钥自动迁移成同名会话（旧密钥继续有效，需在会话页轮换后才有可复制的新明文）。新增 `SessionTests` 与 `AgentApiTests.test_session_api_admin_and_agent`（共 43 个测试）。升级保留 `/var/apps/mail-gateway/var` 下全部数据（新增 `sessions.json`）。
 - **1.1.0**（2026-12-26）· 新增「给 Agent 的临时高权限 Key」：`mgk_` 临时 Key（用途 / 领取人、有效期 1~1440 分钟、权限范围勾选、明文只显示一次、库里只存 SHA-256、过期 / 吊销立即失效、列表状态与两步确认吊销）；新增 `/api/agent/*` 高权限接口（me / send / accounts / keys / logs / stats / settings，按 scope 授权），`/api/v1/send`、`/api/v1/accounts`、`/api/v1/stats` 也接受带对应权限的 `mgk_` Key；「接入」页新增临时 Key 区块与生成弹层。新增 `AgentKeyTests`、`AgentApiTests`（共 37 个测试）。升级保留 `/var/apps/mail-gateway/var` 下全部数据（新增 `agent-keys.json`）。
 
 - **1.0.1**（2026-12-26）· 修复：在飞牛桌面弹窗打开后页面无样式、favicon 变成巨大黑图、按钮无响应（无尾斜杠地址 `/app/mail-gateway` 导致 `app.css` / `app.js` / `favicon.svg` 相对路径 404）。服务端返回 HTML 时注入 `<base href="/app/mail-gateway/">`，`cmd/main` 导出 `MAIL_GATEWAY_BASE_PATH`，CSP `base-uri` 改为 `'self'`，静态资源 404 写 WARN 日志；工具栏按钮改名「独立页面打开」并改用网关绝对地址打开。新增 `GatewayPrefixTests`（网关无尾斜杠入口 base 注入与资源 200、根预览 `<base href="/">`、404 WARN、环境变量优先），测试共 27 个。升级保留 `/var/apps/mail-gateway/var` 下全部数据。
