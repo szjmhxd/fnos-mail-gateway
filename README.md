@@ -28,7 +28,14 @@
 
 ## 图形化管理界面
 
-装好后在飞牛桌面点击 **邮件网关** 图标即可在飞牛 Web 弹窗里打开；工具栏「刷新 / 独立页面」随时可用。截图使用演示数据（邮箱已脱敏）。
+装好后在飞牛桌面点击 **邮件网关** 图标即可在飞牛 Web 弹窗里打开；工具栏「刷新 / 独立页面打开」随时可用。截图使用演示数据（邮箱已脱敏）。
+
+**接入方式（为什么不用端口、不用令牌、不会丢样式）**
+
+- 管理界面只监听飞牛统一网关的 Unix Socket（`$TRIM_APPDEST/app.sock`、`$TRIM_PKGVAR/app.sock`），manifest 里不写 `service_port`；界面本身没有任何 TCP 端口，也没有访问令牌或额外密码，登录态由飞牛校验（与 [xiaomi-camera-viewer](https://github.com/szjmhxd/xiaomi-camera-viewer)、[fnos-port-manager](https://github.com/szjmhxd/fnos-port-manager) 一致）。
+- 飞牛桌面弹窗打开的是**无尾斜杠**地址 `/app/mail-gateway`。相对路径的 `app.css` / `app.js` / `favicon.svg` 会被浏览器解析到 `/app/` 下而 404，出现「页面无样式、图标超大、按钮无响应」。1.0.1 起服务端返回 `index.html` 时自动注入 `<base href="/<前缀>/">`（`cmd/main` 导出 `MAIL_GATEWAY_BASE_PATH=/app/mail-gateway`；未设置时按请求路径前缀推断），CSP 的 `base-uri` 为 `'self'`，静态资源 404 会写 WARN 日志。做法与 [epic-claimer-fpk v1.3.0](https://github.com/szjmhxd/epic-claimer-fpk/releases/tag/v1.3.0) 的修复相同。
+- 工具栏「独立页面打开」用 `location.origin + BASE + hash` 拼出网关绝对地址，同样免端口、免令牌。
+- 唯一额外监听的是独立发信 API 端口（默认 18765，需要调用密钥，可在「设置」里改或关掉）。
 
 | 概览 · 浅色 | 概览 · 深色 |
 | --- | --- |
@@ -159,7 +166,7 @@ curl -X POST "http://100.100.10.77:18765/api/v1/send" \
 
 | 接口 | 鉴权 | 说明 |
 | --- | --- | --- |
-| `GET /api/health` | 否 | `{ "ok": true, "app": "mail-gateway", "version": "1.0.0" }` |
+| `GET /api/health` | 否 | `{ "ok": true, "app": "mail-gateway", "version": "1.0.1" }` |
 | `GET /api/v1/accounts` | 独立端口需 Key | 账号列表（不含授权码）与当前统计日 |
 | `GET /api/v1/stats` | 独立端口需 Key | 总计、按账号统计、按密钥统计、已知剩余额度 |
 
@@ -214,7 +221,7 @@ python3 /var/apps/mail-gateway/target/mail_gateway.py --data-dir /tmp/mgw --web 
 ## 从源码构建与测试
 
 ```bash
-# 1. 单元测试（26 个，纯标准库，不需网络；FakeSMTP 替代真实 SMTP）
+# 1. 单元测试（27 个，纯标准库，不需网络；FakeSMTP 替代真实 SMTP）
 python -W ignore -m unittest discover -s tests
 
 # 2. 前端语法检查 + 对比度校验（Apple HIG）
@@ -240,7 +247,8 @@ FFMPEG=/path/to/ffmpeg python scripts/make_icons.py
 | [tsfoni/SmartRelay](https://github.com/tsfoni/SmartRelay) | — | SMTP 负载均衡中继的思路：多上游账号池、按日额度跟踪并每日自动重置、额度耗尽用 `452` 拒绝、上游失败自动切换与冷却、结构化日志。本项目把它做成飞牛 fpk，并把入站从 SMTP 换成 HTTP JSON API + 调用密钥统计 |
 | [oreste-abizera/smtp-relay-api](https://github.com/oreste-abizera/smtp-relay-api) | — | 「HTTP → SMTP 桥」的接口形态：用一条 HTTP 接口把邮件提交给后台 SMTP 池 |
 | [knadh/smtppool](https://github.com/knadh/smtppool) | MIT | SMTP 连接池的工程实践（连接复用 / 超时 / 错误分类思路）；本项目为每次尝试新建短连接（单次请求量小、更简单可靠） |
-| [szjmhxd/xiaomi-camera-viewer](https://github.com/szjmhxd/xiaomi-camera-viewer)、[szjmhxd/fnos-port-manager](https://github.com/szjmhxd/fnos-port-manager) | — | 飞牛 fpk 的打包结构、飞牛统一网关（`app.sock` + `gatewayPrefix` + iframe）接入方式、桌面弹窗与「独立页面」打开方式、Apple HIG 风格界面基座 |
+| [szjmhxd/xiaomi-camera-viewer](https://github.com/szjmhxd/xiaomi-camera-viewer)、[szjmhxd/fnos-port-manager](https://github.com/szjmhxd/fnos-port-manager) | — | 飞牛 fpk 的打包结构、飞牛统一网关（`app.sock` + `gatewayPrefix` + iframe）接入方式、桌面弹窗与「独立页面打开」方式、Apple HIG 风格界面基座 |
+| [szjmhxd/epic-claimer-fpk](https://github.com/szjmhxd/epic-claimer-fpk/releases/tag/v1.3.0) | — | v1.0.1 修复「桌面弹窗打开无样式」的做法：服务端注入 `<base href="/<前缀>/">`、`cmd/main` 导出 `*_BASE_PATH`、CSP `base-uri 'self'`、静态资源 404 记 WARN 日志、独立页面按钮用网关绝对地址 |
 
 ## 目录结构
 
@@ -261,11 +269,16 @@ mail-gateway/
 │   ├── build-fpk.mjs            # 零依赖 fpk 打包器
 │   ├── make_icons.py            # ffmpeg 缩放图标
 │   ├── icon_source.svg / .png   # 图标源图（1024×1024 透明底）
-├── tests/test_core.py           # 26 个 unittest
+├── tests/test_core.py           # 27 个 unittest
 ├── docs/screenshots/            # README 界面截图
 ├── AGENTS.md                    # 开发约定
 └── LICENSE                      # MIT
 ```
+
+## 更新记录
+
+- **1.0.1**（2026-12-26）· 修复：在飞牛桌面弹窗打开后页面无样式、favicon 变成巨大黑图、按钮无响应（无尾斜杠地址 `/app/mail-gateway` 导致 `app.css` / `app.js` / `favicon.svg` 相对路径 404）。服务端返回 HTML 时注入 `<base href="/app/mail-gateway/">`，`cmd/main` 导出 `MAIL_GATEWAY_BASE_PATH`，CSP `base-uri` 改为 `'self'`，静态资源 404 写 WARN 日志；工具栏按钮改名「独立页面打开」并改用网关绝对地址打开。新增 `GatewayPrefixTests`（网关无尾斜杠入口 base 注入与资源 200、根预览 `<base href="/">`、404 WARN、环境变量优先），测试共 27 个。升级保留 `/var/apps/mail-gateway/var` 下全部数据。
+- **1.0.0**（2026-12-25）· 首个版本：多邮箱授权码池、自动均衡（按剩余额度加权平滑轮询 / 未知额度严格交替）、指定邮箱发送、失败切换与冷却、`mgw_` 调用密钥与按密钥统计、发送历史、Apple HIG 管理界面、飞牛统一网关接入、fpk 打包。
 
 ## License
 
