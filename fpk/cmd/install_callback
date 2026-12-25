@@ -1,0 +1,56 @@
+#!/bin/bash
+# 安装后初始化：建日志目录、补权限、生成默认配置（不覆盖已有配置）、建立命令行软链 /usr/local/bin/mail-gateway。
+set -u
+APP_DIR="${TRIM_APPDEST:-/var/apps/mail-gateway/target}"
+DATA_DIR="${TRIM_PKGVAR:-/var/apps/mail-gateway/var}"
+ENV_FILE="${DATA_DIR}/mail-gateway.env"
+mkdir -p "${DATA_DIR}/logs" 2>/dev/null
+if [ ! -f "${APP_DIR}/mail_gateway.py" ]; then
+  echo "应用文件不完整：缺少 ${APP_DIR}/mail_gateway.py，请重新安装。" > "${TRIM_TEMP_LOGFILE:-/dev/null}"
+  exit 1
+fi
+chmod 755 "${APP_DIR}/mail_gateway.py" 2>/dev/null || true
+# 图形界面静态资源只需可读；unix socket 由主进程启动时自行创建（目录由 main 脚本确认可写）
+chmod -R a+rX "${APP_DIR}/ui" 2>/dev/null || true
+if [ ! -f "${ENV_FILE}" ]; then
+  cat > "${ENV_FILE}" <<'EOF'
+# 邮件网关（mail-gateway）配置文件
+# 推荐直接打开管理界面，在「设置」里在线修改（保存后立即生效并写回本文件）；手动编辑本文件后需在应用中心重启本应用。
+# 账号授权码、调用密钥、统计与发送历史保存在同目录的 accounts.json / api-keys.json / stats.json / history.jsonl（权限 600，首次保存账号时自动生成）。
+
+# 独立发信 API 端口：1=开放（默认 0.0.0.0:18765，需 X-API-Key），0=关闭（关闭后仍可经飞牛统一网关调用 /api/v1/send）
+API_ENABLED=1
+API_BIND=0.0.0.0
+API_PORT=18765
+
+# 自动均衡模式下，账号发送失败后的冷却时长（分钟），0=不冷却
+COOLDOWN_MINUTES=5
+
+# 自动均衡模式下，单次请求最多尝试的账号数（失败自动换下一个）
+MAX_ATTEMPTS=3
+
+# 「接入」页拼接 curl 示例用的对外访问地址，留空则自动用当前访问域名 + API 端口
+# PUBLIC_URL=http://100.100.10.77:18765
+PUBLIC_URL=
+EOF
+fi
+chmod 600 "${ENV_FILE}" 2>/dev/null || true
+
+# 命令行软链 / 包装脚本：mail-gateway start|stop|restart|status，或 mail-gateway --version / --web / --daemon
+if [ -d /usr/local/bin ]; then
+  cat > /usr/local/bin/mail-gateway <<EOF
+#!/bin/sh
+# 邮件网关命令行入口（由 fpk 安装/升级脚本自动生成）
+APP_DIR="${APP_DIR}"
+CMD_MAIN="\${APP_DIR%/target}/cmd/main"
+case "\${1:-}" in
+  start|stop|status) exec "\${CMD_MAIN}" "\$1" ;;
+  restart) "\${CMD_MAIN}" stop && "\${CMD_MAIN}" start ;;
+  *) exec python3 "\${APP_DIR}/mail_gateway.py" "\$@" ;;
+esac
+EOF
+  chmod 755 /usr/local/bin/mail-gateway 2>/dev/null || true
+fi
+
+echo "[$(date '+%F %T')] installed v${TRIM_APPVER:-unknown} arch=$(uname -m)" >> "${DATA_DIR}/logs/lifecycle.log" 2>/dev/null
+exit 0

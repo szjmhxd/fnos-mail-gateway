@@ -1,0 +1,1075 @@
+/*
+ * mail-gateway 管理界面脚本（无依赖、无内联事件，符合 CSP script-src 'self'）
+ * 兼容根路径 / 与 fnOS 网关前缀 /app/mail-gateway。
+ */
+(function () {
+  'use strict';
+
+  var BASE = (function () {
+    var p = location.pathname.replace(/\/index\.html?$/i, '/');
+    return p.charAt(p.length - 1) === '/' ? p : p + '/';
+  })();
+
+  var REFRESH_MS = 20000;
+
+  var TITLES = { overview: '概览', accounts: '账号', logs: '记录', api: '接入', settings: '设置' };
+  var SUBS = { overview: '今日发送与账号状态', accounts: '邮箱授权码池', logs: '发送历史', api: '发信 API 与调用密钥', settings: '端口、均衡与重试' };
+  var TABS = ['overview', 'accounts', 'logs', 'api', 'settings'];
+
+  var ICONS = {
+    overview: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20V11"/><path d="M10 20V4"/><path d="M16 20v-6"/><path d="M22 20H2"/></svg>',
+    accounts: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M3.6 7.6 12 13l8.4-5.4"/></svg>',
+    logs: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 6h12"/><path d="M8 12h12"/><path d="M8 18h12"/><circle cx="4" cy="6" r="0.6" fill="currentColor"/><circle cx="4" cy="12" r="0.6" fill="currentColor"/><circle cx="4" cy="18" r="0.6" fill="currentColor"/></svg>',
+    api: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 8l-4 4 4 4"/><path d="M16 8l4 4-4 4"/><path d="M13.5 5l-3 14"/></svg>',
+    settings: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.2 5.2l2.1 2.1M16.7 16.7l2.1 2.1M5.2 18.8l2.1-2.1M16.7 7.3l2.1-2.1"/></svg>',
+    clock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 1.8"/></svg>',
+    check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M8.2 12.4l2.6 2.6 5-5.4"/></svg>',
+    checkCircle: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12.5l2.8 2.8L16.2 9"/></svg>',
+    alert: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4l8.5 15h-17z"/><path d="M12 10v4.2"/><circle cx="12" cy="17" r="0.4" fill="currentColor"/></svg>',
+    minus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M8.5 12h7"/></svg>',
+    refresh: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20 4.5v3.8h-3.8"/></svg>',
+    plus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>',
+    send: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 3 10.5 13.5"/><path d="M21 3l-6.5 18-4-7.5L3 9.5z"/></svg>',
+    copy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>',
+    external: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6"/><path d="M20 4l-9 9"/><path d="M18 14v4.5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 4 18.5v-11A1.5 1.5 0 0 1 5.5 6H10"/></svg>',
+    info: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5"/><circle cx="12" cy="7.8" r="0.4" fill="currentColor"/></svg>',
+    key: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="M10.8 12.2 20 3"/><path d="M16 7l2.5 2.5"/><path d="M13 10l2 2"/></svg>',
+    trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16"/><path d="M9 7V5h6v2"/><path d="M6.5 7l.8 12.5h9.4L17.5 7"/></svg>',
+    edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17z"/><path d="M13.5 6.5l3 3"/></svg>'
+  };
+
+  var STATUS = {
+    ready: { text: '就绪', cls: 'is-ok', icon: 'checkCircle' },
+    cooldown: { text: '冷却中', cls: 'is-warn', icon: 'clock' },
+    quota_exhausted: { text: '今日额度已用完', cls: 'is-warn', icon: 'minus' },
+    disabled: { text: '已停用', cls: 'is-muted', icon: 'minus' }
+  };
+
+  var SECURITY_LABELS = { ssl: 'SSL/TLS', starttls: 'STARTTLS', plain: '不加密' };
+  var SECURITY_PORTS = { ssl: 465, starttls: 587, plain: 25 };
+
+  var state = {
+    tab: 'overview',
+    embedded: false,
+    data: { overview: null, logs: null, settings: null },
+    loading: {},
+    errors: {},
+    logStatus: '',
+    logAccount: '',
+    logLimit: 100,
+    toastTimer: null,
+    sheetClose: null,
+    armKey: '',
+    armTimer: null
+  };
+
+  // ----- 小工具 -----
+  function $(sel, root) { return (root || document).querySelector(sel); }
+  function pad(n) { return (n < 10 ? '0' : '') + n; }
+
+  function el(tag, props) {
+    var node = document.createElement(tag);
+    var i, k, v;
+    if (props) {
+      for (k in props) {
+        if (!Object.prototype.hasOwnProperty.call(props, k)) continue;
+        v = props[k];
+        if (v === null || v === undefined || v === false) continue;
+        if (k === 'class') node.className = v;
+        else if (k === 'text') node.textContent = v;
+        else if (k === 'value') node.value = v;
+        else if (k === 'checked') node.checked = !!v;
+        else if (k === 'dataset') { for (i in v) { if (Object.prototype.hasOwnProperty.call(v, i)) node.dataset[i] = v[i]; } }
+        else if (k.indexOf('on') === 0 && typeof v === 'function') node.addEventListener(k.slice(2).toLowerCase(), v);
+        else if (k === 'style') { for (i in v) { if (Object.prototype.hasOwnProperty.call(v, i)) node.style[i] = v[i]; } }
+        else if (v === true) node.setAttribute(k, '');
+        else node.setAttribute(k, String(v));
+      }
+    }
+    for (var a = 2; a < arguments.length; a++) {
+      var children = Array.isArray(arguments[a]) ? arguments[a] : [arguments[a]];
+      children.forEach(function (c) {
+        if (c === null || c === undefined || c === false) return;
+        node.appendChild(c.nodeType ? c : document.createTextNode(String(c)));
+      });
+    }
+    return node;
+  }
+
+  function icon(name) {
+    var wrap = document.createElement('span');
+    wrap.innerHTML = ICONS[name] || ICONS.info;
+    return wrap.firstChild;
+  }
+
+  function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
+
+  function isEmbedded() {
+    try { return window.parent !== window; } catch (e) { return true; }
+  }
+
+  // 独立页面：在新标签页打开当前飞牛统一网关地址（/app/mail-gateway/...），复用飞牛登录态，不需要端口或令牌
+  function openStandalone() {
+    var a = document.createElement('a');
+    a.href = location.href;
+    a.target = '_blank';
+    a.rel = 'noopener';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
+  function api(path, options) {
+    var opts = Object.assign({ method: 'GET', headers: { 'Accept': 'application/json' } }, options || {});
+    if (opts.body !== undefined && typeof opts.body !== 'string') {
+      opts.body = JSON.stringify(opts.body);
+      opts.headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers);
+    }
+    return fetch(BASE + 'api/' + path, opts).then(function (res) {
+      return res.json().catch(function () { return { ok: false, message: '服务器返回异常（HTTP ' + res.status + '）' }; })
+        .then(function (body) {
+          if (!res.ok || !body || body.ok === false) {
+            var msg = (body && (body.message || body.error)) || ('请求失败（HTTP ' + res.status + '）');
+            var err = new Error(msg);
+            err.status = res.status;
+            err.body = body || {};
+            throw err;
+          }
+          return body;
+        });
+    });
+  }
+
+  // ----- 时间 / 格式化 -----
+  function fmtTime(ts) {
+    ts = Number(ts || 0);
+    if (!ts) return '—';
+    var d = new Date(ts * 1000);
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+  }
+  function fmtShort(ts) {
+    ts = Number(ts || 0);
+    if (!ts) return '—';
+    var d = new Date(ts * 1000);
+    return pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+  function whenText(ts) {
+    ts = Number(ts || 0);
+    if (!ts) return '从未';
+    var diff = Math.floor(Date.now() / 1000) - ts;
+    if (diff < 60) return '刚刚';
+    if (diff < 3600) return Math.floor(diff / 60) + ' 分钟前';
+    if (diff < 86400) return Math.floor(diff / 3600) + ' 小时前';
+    return fmtShort(ts);
+  }
+  function pct(ok, total) {
+    if (!total) return '—';
+    return Math.round((ok / total) * 100) + '%';
+  }
+  function maskAddr(addr) {
+    addr = String(addr || '');
+    var at = addr.indexOf('@');
+    if (at <= 0) return addr;
+    return addr.slice(0, 1) + '***' + addr.slice(at);
+  }
+  function addrListText(list) {
+    list = list || [];
+    if (!list.length) return '（无）';
+    var head = list[0];
+    return list.length > 1 ? head + ' 等 ' + list.length + ' 人' : head;
+  }
+
+  function toast(message, kind, ms) {
+    var node = $('#toast');
+    clear(node);
+    var ic = kind === 'bad' ? 'alert' : (kind === 'ok' ? 'checkCircle' : 'info');
+    node.appendChild(icon(ic));
+    node.appendChild(el('span', { text: message }));
+    node.className = 'toast' + (kind ? ' is-' + kind : '');
+    node.hidden = false;
+    if (state.toastTimer) clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(function () { node.hidden = true; }, ms || 3500);
+  }
+
+  function copyText(text, btn) {
+    function done() {
+      if (btn) {
+        var old = btn.textContent;
+        btn.textContent = '已复制';
+        setTimeout(function () { btn.textContent = old; }, 1500);
+      }
+    }
+    function fallback() {
+      var ta = el('textarea', { value: text, style: { position: 'fixed', top: '-1000px', opacity: '0' } });
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      try { document.execCommand('copy'); done(); } catch (e) { toast('复制失败，请手动选择文本复制', 'bad'); }
+      ta.remove();
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, fallback);
+    } else {
+      fallback();
+    }
+  }
+
+  function codeBlock(text, copyLabel) {
+    var wrap = el('div', { class: 'code-block' });
+    wrap.appendChild(el('pre', { text: text }));
+    var btn = el('button', { class: 'btn btn--tinted btn--small copy-btn', type: 'button', 'aria-label': '复制' }, copyLabel || '复制');
+    btn.addEventListener('click', function () { copyText(text, btn); });
+    wrap.appendChild(btn);
+    return wrap;
+  }
+
+  // ----- 导航 -----
+  function tabFromHash() {
+    var h = (location.hash || '').replace(/^#\/?/, '');
+    return TABS.indexOf(h) >= 0 ? h : 'overview';
+  }
+
+  function switchTab(tab) {
+    if (TABS.indexOf(tab) < 0) tab = 'overview';
+    state.tab = tab;
+    if (location.hash !== '#/' + tab) {
+      try { history.replaceState(null, '', '#/' + tab); } catch (e) { /* ignore */ }
+    }
+    document.querySelectorAll('[data-tab]').forEach(function (b) {
+      if (b.getAttribute('aria-current')) {
+        if (b.dataset.tab === tab) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+      }
+    });
+    $('#page-title').textContent = TITLES[tab];
+    $('#page-sub').textContent = SUBS[tab];
+    loadTab(tab, false);
+  }
+
+  function renderShell() {
+    var side = $('#nav-sidebar');
+    var bar = $('#nav-tabbar');
+    clear(side);
+    clear(bar);
+    TABS.forEach(function (t) {
+      side.appendChild(el('button', { class: 'sidebar-item', type: 'button', dataset: { tab: t }, onclick: function () { switchTab(t); } },
+        icon(t), el('span', { text: TITLES[t] })));
+      bar.appendChild(el('button', { class: 'tab', type: 'button', dataset: { tab: t }, onclick: function () { switchTab(t); } },
+        icon(t), TITLES[t]));
+    });
+    var actions = $('#toolbar-actions');
+    clear(actions);
+    actions.appendChild(el('button', { class: 'btn btn--tinted btn--compact', type: 'button', 'aria-label': '刷新', onclick: function () { loadTab(state.tab, false, true); } },
+      icon('refresh'), el('span', { class: 'btn-label', text: '刷新' })));
+    actions.appendChild(el('button', { class: 'btn btn--tinted btn--compact', type: 'button', 'aria-label': '独立页面打开', onclick: openStandalone },
+      icon('external'), el('span', { class: 'btn-label', text: '独立页面' })));
+  }
+
+  function updateSidebarFoot() {
+    var foot = $('#sidebar-foot');
+    clear(foot);
+    var ov = state.data.overview;
+    var ver = (ov && ov.version) || '1.0.0';
+    var verNode = el('span', { class: 'brand-sub' });
+    verNode.style.display = 'block';
+    verNode.textContent = '版本 ' + ver + ' · ' + (state.embedded ? '飞牛 Web 弹窗' : '独立页面');
+    foot.appendChild(verNode);
+    if (ov) {
+      var t = el('span', { class: 'brand-sub' });
+      t.style.display = 'block';
+      t.textContent = ov.server && ov.server.time ? '服务器时间 ' + ov.server.time : '';
+      foot.appendChild(t);
+    }
+  }
+
+  // ----- 加载 -----
+  function loadTab(tab, silent, force) {
+    if (state.loading[tab] && !force) return Promise.resolve();
+    state.loading[tab] = true;
+    if (!silent && !state.data[tab]) renderView();
+    var job;
+    if (tab === 'overview') {
+      job = api('overview').then(function (d) { state.data.overview = d; });
+    } else if (tab === 'accounts') {
+      job = api('overview').then(function (d) { state.data.overview = d; });
+    } else if (tab === 'logs') {
+      job = api('logs?limit=' + state.logLimit + '&status=' + encodeURIComponent(state.logStatus) + '&account=' + encodeURIComponent(state.logAccount))
+        .then(function (d) { state.data.logs = d.logs || []; });
+    } else if (tab === 'api') {
+      job = Promise.all([api('overview').then(function (d) { state.data.overview = d; }), api('settings').then(function (d) { state.data.settings = d; })])
+        .then(function () { state.data.apiLoaded = true; });
+    } else if (tab === 'settings') {
+      job = api('settings').then(function (d) { state.data.settings = d; });
+    } else {
+      job = api('overview').then(function (d) { state.data.overview = d; });
+    }
+    job.then(function () {
+      state.loading[tab] = false;
+      state.errors[tab] = '';
+      if (state.tab === tab) { renderView(); updateSidebarFoot(); }
+    }, function (err) {
+      state.loading[tab] = false;
+      state.errors[tab] = err.message || '加载失败';
+      if (state.tab === tab) renderView();
+    });
+    return job;
+  }
+
+  function errorBlock(message, onRetry) {
+    return el('div', { class: 'empty' }, icon('alert'),
+      el('div', { class: 'empty-title', text: '加载失败' }),
+      el('div', { class: 't-footnote', text: message }),
+      el('button', { class: 'btn btn--tinted', type: 'button', onclick: onRetry }, '重试'));
+  }
+
+  function renderView() {
+    var view = document.getElementById('view');
+    if (state.errors[state.tab] && !(state.tab === 'overview' && state.data.overview)) {
+      clear(view);
+      view.appendChild(errorBlock(state.errors[state.tab], function () { loadTab(state.tab, false, true); }));
+      return;
+    }
+    if (state.tab === 'overview') return renderOverview(view);
+    if (state.tab === 'accounts') return renderAccounts(view);
+    if (state.tab === 'logs') return renderLogs(view);
+    if (state.tab === 'api') return renderApi(view);
+    if (state.tab === 'settings') return renderSettings(view);
+  }
+
+  // ----- 通用片段 -----
+  function badge(kind, text, iconName) {
+    return el('span', { class: 'badge is-' + kind }, iconName ? icon(iconName) : null, el('span', { text: text }));
+  }
+
+  function statusBadge(status) {
+    var s = STATUS[status] || STATUS.ready;
+    return badge(s.cls.replace('is-', ''), s.text, s.icon);
+  }
+
+  function sectionHead(title, action) {
+    return el('div', { class: 'section-head' }, el('h2', { class: 't-headline', text: title }), action || null);
+  }
+
+  function logBadge(rec) {
+    return rec.ok ? badge('ok', '成功', 'checkCircle') : badge('bad', '失败', 'alert');
+  }
+
+  function logRow(rec) {
+    var sub = fmtTime(rec.ts) + ' · ' + maskAddr(rec.from || '—') + ' → ' + addrListText(rec.to);
+    var right = el('div', { class: 'row-end' },
+      logBadge(rec),
+      el('span', { class: 't-caption-1 t-secondary', text: rec.ok ? ('耗时 ' + rec.duration_ms + ' ms') : (rec.duration_ms + ' ms') }));
+    var main = el('div', { class: 'row-main' },
+      el('div', { class: 'row-title', text: rec.subject || '（无主题）' }),
+      el('div', { class: 'row-sub', text: sub }));
+    if (rec.mode === 'auto' && (rec.attempts || []).length > 1) {
+      main.appendChild(el('div', { class: 'row-sub', text: '自动均衡 · 尝试了 ' + rec.attempts.length + ' 个账号' }));
+    }
+    if (!rec.ok && rec.error) {
+      main.appendChild(el('div', { class: 'row-sub t-bad', text: rec.error }));
+    }
+    return el('div', { class: 'result-row' }, main, right);
+  }
+
+  function emptyBlock(iconName, title, desc, btn) {
+    return el('div', { class: 'empty' }, icon(iconName),
+      el('div', { class: 'empty-title', text: title }),
+      desc ? el('div', { class: 't-footnote', text: desc }) : null,
+      btn || null);
+  }
+
+  // ----- 概览 -----
+  function renderOverview(view) {
+    clear(view);
+    var ov = state.data.overview;
+    if (!ov) {
+      view.appendChild(el('div', { class: 'skeleton skeleton--card' }));
+      return;
+    }
+    var s = ov.summary;
+    var apiInfo = ov.api || {};
+    var apiText = apiInfo.running
+      ? '运行中 · ' + apiInfo.bind + ':' + apiInfo.port
+      : (apiInfo.preview ? '本地预览模式未启动（部署到飞牛后按设置监听）' : (!apiInfo.enabled ? '未开启（可在「设置」里打开）' : ('启动失败：' + (apiInfo.error || '未知原因'))));
+
+    var grid = el('div', { class: 'stat-grid' },
+      el('div', { class: 'stat-card' },
+        el('span', { class: 'stat-label', text: '今日成功' }),
+        el('span', { class: 'stat-value', text: String(s.today_ok) }),
+        el('span', { class: 'stat-hint', text: '今日失败 ' + s.today_failed + ' 次' })),
+      el('div', { class: 'stat-card' },
+        el('span', { class: 'stat-label', text: '可用账号' }),
+        el('span', { class: 'stat-value', text: s.accounts_ready + ' / ' + s.accounts_enabled }),
+        el('span', { class: 'stat-hint', text: '共 ' + s.accounts_total + ' 个账号' })),
+      el('div', { class: 'stat-card' },
+        el('span', { class: 'stat-label', text: '已知剩余额度' }),
+        el('span', { class: 'stat-value', text: s.has_known_limits ? String(s.known_remaining) : '—' }),
+        el('span', { class: 'stat-hint', text: s.has_known_limits ? '按账号日额度统计' : '未设置日额度' })),
+      el('div', { class: 'stat-card' },
+        el('span', { class: 'stat-label', text: '累计请求' }),
+        el('span', { class: 'stat-value', text: String(s.requests) }),
+        el('span', { class: 'stat-hint', text: '成功 ' + s.ok + ' · 失败 ' + s.failed }))
+    );
+    view.appendChild(grid);
+
+    // API 状态
+    var apiCard = el('div', { class: 'card' },
+      el('div', { class: 'list-row', style: { padding: '4px 0' } },
+        el('div', { class: 'row-label' },
+          el('span', { class: 't-headline', text: '发信 API' }),
+          el('small', { text: apiText })),
+        apiInfo.running ? badge('ok', '运行中', 'checkCircle') : (apiInfo.preview ? badge('muted', '预览模式', 'minus') : (apiInfo.enabled ? badge('bad', '未运行', 'alert') : badge('muted', '未开启', 'minus')))),
+      el('div', { class: 'list-row', style: { padding: '4px 0' } },
+        el('div', { class: 'row-label' },
+          el('span', { class: 't-headline', text: '管理界面' }),
+          el('small', { text: '飞牛统一网关 /app/mail-gateway · 不占端口 · 由飞牛校验登录态' })),
+        badge('info', '飞牛网关', 'checkCircle'))
+    );
+    view.appendChild(apiCard);
+
+    if (!ov.accounts.length) {
+      view.appendChild(el('div', { class: 'hint-card' }, icon('info'),
+        el('div', null,
+          el('strong', { text: '还没有邮箱账号。' }),
+          '先添加至少一个公共邮箱（例如 163 邮箱的 SMTP 服务器 smtp.163.com、授权码、每日额度），之后就能通过发信 API 自动均衡地从这些邮箱发出邮件。'),
+        null));
+      view.appendChild(el('button', { class: 'btn btn--prominent', type: 'button', onclick: function () { switchTab('accounts'); } }, icon('plus'), '添加邮箱账号'));
+      return;
+    }
+
+    // 账号状态
+    view.appendChild(sectionHead('账号状态', el('button', { class: 'btn btn--plain btn--small', type: 'button', onclick: function () { switchTab('accounts'); } }, '管理账号')));
+    var list = el('div', { class: 'list' });
+    ov.accounts.forEach(function (a) {
+      var st = a.stats;
+      var limitText = a.daily_limit > 0 ? st.today_ok + ' / ' + a.daily_limit : st.today_ok + ' / 不限';
+      var rowMain = el('div', { class: 'row-main' },
+        el('div', { class: 'row-title', text: a.name }),
+        el('div', { class: 'row-sub', text: a.email }),
+        a.daily_limit > 0 ? progressBar(st.today_ok, a.daily_limit) : null,
+        el('div', { class: 'row-sub', text: '今日 ' + limitText + ' · 成功率 ' + pct(st.ok, st.ok + st.failed) }));
+      var row = el('button', { class: 'list-row', type: 'button', style: { alignItems: 'flex-start' }, onclick: function () { switchTab('accounts'); } },
+        rowMain, el('div', { class: 'row-end' }, statusBadge(a.status)));
+      list.appendChild(row);
+    });
+    view.appendChild(list);
+
+    // 最近发送
+    view.appendChild(sectionHead('最近发送', el('button', { class: 'btn btn--plain btn--small', type: 'button', onclick: function () { switchTab('logs'); } }, '全部记录')));
+    if (!ov.recent || !ov.recent.length) {
+      view.appendChild(emptyBlock('send', '还没有发送记录', '通过发信 API 或在「账号」页点「测试发送」后，这里会出现最近的结果。'));
+    } else {
+      var recent = el('div', { class: 'list' });
+      ov.recent.slice(0, 8).forEach(function (rec) { recent.appendChild(logRow(rec)); });
+      view.appendChild(recent);
+    }
+  }
+
+  function progressBar(used, limit) {
+    var ratio = limit > 0 ? Math.min(1, Math.max(0, used / limit)) : 0;
+    var cls = ratio >= 1 ? 'is-full' : (ratio >= 0.8 ? 'is-warn' : '');
+    var fill = el('span', { class: cls });
+    fill.style.width = Math.round(ratio * 100) + '%';
+    return el('div', { class: 'progress', role: 'presentation' }, fill);
+  }
+
+  // ----- 账号 -----
+  function renderAccounts(view) {
+    clear(view);
+    var ov = state.data.overview;
+    if (!ov) {
+      view.appendChild(el('div', { class: 'skeleton skeleton--card' }));
+      return;
+    }
+    view.appendChild(sectionHead('发件账号（' + ov.accounts.length + '）',
+      el('button', { class: 'btn btn--prominent btn--small', type: 'button', onclick: function () { openAccountSheet(null); } }, icon('plus'), '添加账号')));
+
+    if (!ov.accounts.length) {
+      view.appendChild(emptyBlock('accounts', '还没有账号', '添加公共邮箱的 SMTP 配置和授权码。填了「每日额度」会按剩余额度加权均衡；不填则按账号交替轮询。',
+        el('button', { class: 'btn btn--prominent', type: 'button', onclick: function () { openAccountSheet(null); } }, icon('plus'), '添加第一个账号')));
+      return;
+    }
+
+    ov.accounts.forEach(function (a) { view.appendChild(accountCard(a)); });
+
+    view.appendChild(el('p', { class: 'form-hint', text: '提示：公共邮箱的授权码一般有有效期（如 163 为 180 天），过期后在本页「编辑」里粘贴新授权码即可，原账号 ID 和统计会保留。' }));
+  }
+
+  function accountCard(a) {
+    var st = a.stats;
+    var initial = (a.name || a.email || '?').trim().charAt(0).toUpperCase();
+    var head = el('div', { class: 'acct-head' },
+      el('span', { class: 'acct-avatar', 'aria-hidden': 'true', text: initial }),
+      el('div', { class: 'acct-main' },
+        el('div', { class: 'acct-name' }, el('span', { text: a.name }), statusBadge(a.status)),
+        el('div', { class: 'acct-email', text: a.email }),
+        el('div', { class: 'acct-meta', text: a.smtp_host + ':' + a.smtp_port + ' · ' + (SECURITY_LABELS[a.security] || a.security) + ' · ' + (a.has_password ? '授权码已保存' : '未填授权码') + (a.remark ? ' · ' + a.remark : '') })));
+
+    var body = [head];
+    if (a.daily_limit > 0) body.push(progressBar(st.today_ok, a.daily_limit));
+    body.push(el('div', { class: 'acct-stats' },
+      el('span', null, '今日 ', el('strong', { text: String(st.today_ok) }), a.daily_limit > 0 ? ' / ' + a.daily_limit : ' / 不限'),
+      el('span', null, '累计成功 ', el('strong', { text: String(st.ok) })),
+      el('span', null, '失败 ', el('strong', { text: String(st.failed) })),
+      el('span', null, '成功率 ', el('strong', { text: pct(st.ok, st.ok + st.failed) })),
+      el('span', null, '最近使用 ', el('strong', { text: whenText(st.last_used_at) }))));
+
+    if (st.last_error) {
+      body.push(el('div', { class: 'acct-error', text: '最近错误（' + fmtShort(st.last_error_at) + '）：' + st.last_error }));
+    }
+
+    var delBtn = el('button', { class: 'btn btn--danger btn--small', type: 'button' }, icon('trash'), '删除');
+    delBtn.addEventListener('click', function () {
+      armAction(delBtn, 'account:' + a.id, '删除', function () {
+        api('accounts/' + encodeURIComponent(a.id), { method: 'DELETE' }).then(function () {
+          toast('已删除账号「' + a.name + '」', 'ok');
+          loadTab('accounts', false, true);
+        }, function (err) { toast(err.message, 'bad'); });
+      });
+    });
+    var toggle = el('button', {
+      class: 'switch', type: 'button', role: 'switch', 'aria-checked': a.enabled ? 'true' : 'false', 'aria-label': (a.enabled ? '停用' : '启用') + '账号 ' + a.name,
+      onclick: function () {
+        var next = !a.enabled;
+        api('accounts/' + encodeURIComponent(a.id), { method: 'POST', body: { enabled: next } }).then(function () {
+          toast(next ? '已启用「' + a.name + '」' : '已停用「' + a.name + '」', 'ok');
+          loadTab('accounts', false, true);
+        }, function (err) { toast(err.message, 'bad'); });
+      }
+    });
+
+    var actions = el('div', { class: 'acct-actions' },
+      el('button', { class: 'btn btn--tinted btn--small', type: 'button', onclick: function () { openTestSheet(a); } }, icon('send'), '测试发送'),
+      el('button', { class: 'btn btn--plain btn--small', type: 'button', onclick: function () { openAccountSheet(a); } }, icon('edit'), '编辑'),
+      el('span', { style: { flex: '1 1 auto' } }),
+      toggle, delBtn);
+    body.push(actions);
+
+    return el('div', { class: 'acct-card' }, body);
+  }
+
+  function armAction(btn, key, idleLabel, onConfirm) {
+    if (state.armKey === key) {
+      state.armKey = '';
+      if (state.armTimer) { clearTimeout(state.armTimer); state.armTimer = null; }
+      btn.classList.remove('is-armed');
+      onConfirm();
+      return;
+    }
+    state.armKey = key;
+    if (state.armTimer) clearTimeout(state.armTimer);
+    var old = btn.querySelector('.arm-label') ? btn.querySelector('.arm-label').textContent : idleLabel;
+    btn.innerHTML = '';
+    btn.appendChild(icon('alert'));
+    btn.appendChild(el('span', { class: 'arm-label', text: '确认删除' }));
+    btn.style.color = 'var(--bad-text)';
+    state.armTimer = setTimeout(function () {
+      state.armKey = '';
+      btn.innerHTML = '';
+      btn.appendChild(icon('trash'));
+      btn.appendChild(el('span', { text: old }));
+      btn.style.color = '';
+    }, 3500);
+  }
+
+  // ----- 弹层 -----
+  function openSheet(title, bodyNodes, footNodes) {
+    closeSheet();
+    var root = document.getElementById('sheet-root');
+    clear(root);
+    var backdrop = el('div', { class: 'sheet-backdrop', role: 'presentation' });
+    var sheet = el('div', { class: 'sheet', role: 'dialog', 'aria-modal': 'true', 'aria-label': title });
+    var head = el('div', { class: 'sheet-head' },
+      el('span', { class: 'sheet-title', text: title }),
+      el('button', { class: 'btn btn--plain btn--small', type: 'button', onclick: closeSheet }, '关闭'));
+    var body = el('div', { class: 'sheet-body' }, bodyNodes || []);
+    var foot = footNodes && footNodes.length ? el('div', { class: 'sheet-foot' }, footNodes) : null;
+    sheet.appendChild(head);
+    sheet.appendChild(body);
+    if (foot) sheet.appendChild(foot);
+    backdrop.appendChild(sheet);
+    backdrop.addEventListener('click', function (e) { if (e.target === backdrop) closeSheet(); });
+    root.appendChild(backdrop);
+    state.sheetClose = closeSheet;
+    var first = sheet.querySelector('input, textarea, select, button');
+    if (first) { try { first.focus(); } catch (e) { /* ignore */ } }
+    return { body: body, foot: foot, close: closeSheet };
+  }
+
+  function closeSheet() {
+    var root = document.getElementById('sheet-root');
+    if (!root) return;
+    clear(root);
+    state.sheetClose = null;
+  }
+
+  function fieldGroup(label, input, hint) {
+    return el('div', { class: 'field-group' },
+      el('label', { class: 'field-label', for: input.id, text: label }),
+      input,
+      hint ? el('div', { class: 'field-hint', text: hint }) : null);
+  }
+
+  function inputEl(id, props) {
+    return el('input', Object.assign({ class: 'field', id: id, type: 'text', autocomplete: 'off', spellcheck: 'false' }, props || {}));
+  }
+
+  // --- 账号新增 / 编辑弹层 ---
+  function openAccountSheet(acc) {
+    var editing = !!acc;
+    var sec = editing ? acc.security : 'ssl';
+    var nameIn = inputEl('f-name', { value: editing ? acc.name : '', placeholder: '如：163 主号' });
+    var emailIn = inputEl('f-email', { value: editing ? acc.email : '', placeholder: 'you@163.com', type: 'email' });
+    var pwdIn = inputEl('f-password', { value: '', type: 'password', placeholder: editing && acc.has_password ? '已保存，留空表示不修改' : '邮箱授权码 / 客户端专用密码' });
+    var hostIn = inputEl('f-host', { value: editing ? acc.smtp_host : 'smtp.163.com', placeholder: 'smtp.163.com' });
+    var portIn = inputEl('f-port', { value: String(editing ? acc.smtp_port : 465), inputmode: 'numeric' });
+    var userIn = inputEl('f-user', { value: editing ? acc.username : '', placeholder: '默认与发件邮箱相同' });
+    var fromNameIn = inputEl('f-fromname', { value: editing ? acc.from_name : '', placeholder: '可选，如：系统通知' });
+    var limitIn = inputEl('f-limit', { value: String(editing ? acc.daily_limit : 0), inputmode: 'numeric' });
+    var remarkIn = inputEl('f-remark', { value: editing ? acc.remark : '', placeholder: '可选' });
+    var enabledSw = el('button', { class: 'switch', type: 'button', role: 'switch', 'aria-checked': editing ? (acc.enabled ? 'true' : 'false') : 'true', 'aria-label': '启用该账号' });
+    enabledSw.addEventListener('click', function () {
+      enabledSw.setAttribute('aria-checked', enabledSw.getAttribute('aria-checked') === 'true' ? 'false' : 'true');
+    });
+
+    var seg = el('div', { class: 'segmented', role: 'group', 'aria-label': '加密方式' });
+    Object.keys(SECURITY_LABELS).forEach(function (key) {
+      var b = el('button', { type: 'button', 'aria-pressed': sec === key ? 'true' : 'false', text: SECURITY_LABELS[key] });
+      b.addEventListener('click', function () {
+        var oldDefault = SECURITY_PORTS[sec];
+        var portChanged = Number(portIn.value) !== oldDefault;
+        sec = key;
+        seg.querySelectorAll('button').forEach(function (x) { x.setAttribute('aria-pressed', x === b ? 'true' : 'false'); });
+        if (!portChanged) portIn.value = String(SECURITY_PORTS[key]);
+      });
+      seg.appendChild(b);
+    });
+
+    var errBox = el('div', { class: 'field-error', role: 'alert' });
+    var saveBtn = el('button', { class: 'btn btn--prominent', type: 'button' }, '保存');
+    var cancelBtn = el('button', { class: 'btn btn--plain', type: 'button', onclick: closeSheet }, '取消');
+
+    var body = [
+      fieldGroup('账号名称', nameIn, '用于在记录和指定发件时识别，可留空（默认取邮箱前缀）'),
+      fieldGroup('发件邮箱地址', emailIn, '必须是这个邮箱的完整地址，From 会使用它（公共邮箱要求与登录账号一致）'),
+      fieldGroup('授权码 / 客户端专用密码', pwdIn, editing ? '留空表示保持原授权码不变' : '从邮箱设置里生成，例如 163 的「授权码」'),
+      el('div', { class: 'field-row-2' },
+        fieldGroup('SMTP 服务器', hostIn, '如 smtp.163.com / smtp.qq.com'),
+        fieldGroup('端口', portIn, '465 / 587 / 25')),
+      fieldGroup('加密方式', seg, '465 一般选 SSL/TLS；587 选 STARTTLS'),
+      el('div', { class: 'field-row-2' },
+        fieldGroup('SMTP 用户名', userIn, '默认同上方的发件邮箱'),
+        fieldGroup('每日额度', limitIn, '0 = 不知道 / 不限制；填写后按剩余额度加权')),
+      el('div', { class: 'field-row-2' },
+        fieldGroup('发件人显示名', fromNameIn, '可选，显示在收件人看到的名字'),
+        fieldGroup('备注', remarkIn, '可选')),
+      el('div', { class: 'form-static', style: { padding: '12px 0 0' } },
+        el('div', { class: 'static-label' }, el('span', { text: '启用该账号' }), el('small', { text: '停用后自动均衡不会再选它' })),
+        enabledSw),
+      errBox
+    ];
+
+    saveBtn.addEventListener('click', function () {
+      errBox.textContent = '';
+      var payload = {
+        name: nameIn.value.trim(),
+        email: emailIn.value.trim(),
+        smtp_host: hostIn.value.trim(),
+        smtp_port: Number(portIn.value),
+        security: sec,
+        username: userIn.value.trim(),
+        from_name: fromNameIn.value.trim(),
+        daily_limit: Number(limitIn.value || 0),
+        remark: remarkIn.value.trim(),
+        enabled: enabledSw.getAttribute('aria-checked') === 'true'
+      };
+      if (pwdIn.value.trim()) payload.password = pwdIn.value.trim();
+      if (!editing && !payload.password) { errBox.textContent = '请填写授权码'; return; }
+      if (!payload.email || payload.email.indexOf('@') < 1) { errBox.textContent = '请填写正确的发件邮箱地址'; return; }
+      if (!payload.smtp_host) { errBox.textContent = '请填写 SMTP 服务器'; return; }
+      if (!payload.smtp_port || payload.smtp_port < 1 || payload.smtp_port > 65535) { errBox.textContent = '端口应在 1 ~ 65535 之间'; return; }
+      if (!isFinite(payload.daily_limit) || payload.daily_limit < 0) { errBox.textContent = '每日额度应为不小于 0 的整数'; return; }
+      saveBtn.disabled = true;
+      var req = editing
+        ? api('accounts/' + encodeURIComponent(acc.id), { method: 'POST', body: payload })
+        : api('accounts', { method: 'POST', body: payload });
+      req.then(function () {
+        closeSheet();
+        toast(editing ? '已保存「' + payload.name + '」' : '已添加账号「' + (payload.name || payload.email) + '」', 'ok');
+        loadTab('accounts', false, true);
+      }, function (err) {
+        saveBtn.disabled = false;
+        errBox.textContent = err.message || '保存失败';
+      });
+    });
+
+    openSheet(editing ? '编辑账号' : '添加邮箱账号', body, [cancelBtn, saveBtn]);
+  }
+
+  // --- 测试发送弹层 ---
+  function openTestSheet(acc) {
+    var toIn = inputEl('t-to', { placeholder: '收件邮箱，如 you@qq.com', type: 'email' });
+    var result = el('div', { class: 'field-hint', role: 'status' });
+    var sendBtn = el('button', { class: 'btn btn--prominent', type: 'button' }, icon('send'), '发送测试');
+    var body = [
+      el('div', { class: 'field-hint', style: { marginTop: '0', marginBottom: '12px' } },
+        '使用账号「' + acc.name + '」(' + acc.email + ') 发一封测试邮件，会真实消耗该账号的发送额度。'),
+      fieldGroup('收件邮箱', toIn, ''),
+      result
+    ];
+    sendBtn.addEventListener('click', function () {
+      var to = toIn.value.trim();
+      if (!to) { result.textContent = '请填写收件邮箱'; result.className = 'field-error'; return; }
+      sendBtn.disabled = true;
+      result.className = 'field-hint';
+      result.textContent = '正在发送…';
+      api('accounts/' + encodeURIComponent(acc.id) + '/test', { method: 'POST', body: { to: to } }).then(function (res) {
+        sendBtn.disabled = false;
+        result.className = 'field-hint t-ok';
+        result.textContent = '已发送：' + res.account.email + ' → ' + to + '（耗时 ' + res.attempts[0].ms + ' ms）';
+        toast('测试邮件已发送', 'ok');
+        loadTab('accounts', true, true);
+      }, function (err) {
+        sendBtn.disabled = false;
+        result.className = 'field-error';
+        result.textContent = err.message || '发送失败';
+      });
+    });
+    openSheet('测试发送 · ' + acc.name, body, [el('button', { class: 'btn btn--plain', type: 'button', onclick: closeSheet }, '关闭'), sendBtn]);
+  }
+
+  // ----- 记录 -----
+  function renderLogs(view) {
+    clear(view);
+    var ov = state.data.overview;
+    var accounts = (ov && ov.accounts) || [];
+    var logs = state.data.logs;
+
+    var seg = el('div', { class: 'segmented', role: 'group', 'aria-label': '按状态筛选' });
+    [['', '全部'], ['ok', '成功'], ['failed', '失败']].forEach(function (pair) {
+      var b = el('button', { type: 'button', 'aria-pressed': state.logStatus === pair[0] ? 'true' : 'false', text: pair[1] });
+      b.addEventListener('click', function () { state.logStatus = pair[0]; state.logLimit = 100; loadTab('logs', false, true); });
+      seg.appendChild(b);
+    });
+    view.appendChild(seg);
+
+    var sel = el('select', { class: 'field', id: 'log-account', 'aria-label': '按账号筛选', style: { marginBottom: '16px' } },
+      el('option', { value: '', text: '全部账号' }),
+      accounts.map(function (a) { return el('option', { value: a.id, text: a.name + ' · ' + a.email, selected: state.logAccount === a.id }); }));
+    sel.addEventListener('change', function () { state.logAccount = sel.value; state.logLimit = 100; loadTab('logs', false, true); });
+    view.appendChild(sel);
+
+    if (!logs) {
+      view.appendChild(el('div', { class: 'skeleton skeleton--card' }));
+      return;
+    }
+    if (!logs.length) {
+      view.appendChild(emptyBlock('logs', '没有符合条件的记录', '发信 API、管理界面测试发送的记录都会出现在这里（最多保留最近 5000 条）。'));
+      return;
+    }
+    var list = el('div', { class: 'list' });
+    logs.forEach(function (rec) { list.appendChild(logRow(rec)); });
+    view.appendChild(list);
+    if (logs.length >= state.logLimit) {
+      view.appendChild(el('div', { style: { textAlign: 'center', marginBottom: '24px' } },
+        el('button', { class: 'btn btn--tinted', type: 'button', onclick: function () { state.logLimit = Math.min(1000, state.logLimit + 100); loadTab('logs', false, true); } }, '加载更多')));
+    }
+  }
+
+  // ----- 接入（API 与密钥） -----
+  function apiBase(settings) {
+    if (settings && settings.public_url) return String(settings.public_url).replace(/\/+$/, '');
+    var port = (settings && settings.api_port) || 18765;
+    var host = location.hostname || '127.0.0.1';
+    return 'http://' + host + ':' + port;
+  }
+
+  function renderApi(view) {
+    clear(view);
+    var ov = state.data.overview;
+    var st = state.data.settings && state.data.settings.settings;
+    if (!ov || !st) {
+      view.appendChild(el('div', { class: 'skeleton skeleton--card' }));
+      return;
+    }
+    var apiInfo = ov.api || {};
+    var base = apiBase(st);
+    var statusNode;
+    if (apiInfo.running) statusNode = badge('ok', '运行中 · 端口 ' + apiInfo.port, 'checkCircle');
+    else if (apiInfo.preview) statusNode = badge('muted', '预览模式未启动', 'minus');
+    else if (apiInfo.enabled) statusNode = badge('bad', '启动失败', 'alert');
+    else statusNode = badge('muted', '未开启', 'minus');
+
+    var endpoint = el('div', { class: 'card' },
+      el('div', { class: 'list-row', style: { padding: '0 0 8px' } },
+        el('div', { class: 'row-label' }, el('span', { class: 't-headline', text: '发信接口' }), el('small', { text: 'POST ' + base + '/api/v1/send' })),
+        statusNode),
+      apiInfo.error ? el('div', { class: 'acct-error', text: apiInfo.error }) : null,
+      apiInfo.preview ? el('div', { class: 'field-hint', text: '当前是本地 --web 预览，不启动独立 API 端口；安装到飞牛后按「设置」里的开关与端口监听。' }) : null,
+      !apiInfo.running && apiInfo.enabled && !apiInfo.preview ? el('div', { class: 'field-hint', text: '可在「设置」里换一个端口后保存，立即生效。' }) : null,
+      !apiInfo.enabled && !apiInfo.preview ? el('div', { class: 'field-hint', text: '独立 API 端口当前关闭；可在「设置」里打开。' }) : null,
+      el('div', { class: 'field-hint', text: '鉴权：请求头 X-API-Key: <调用密钥>（或 Authorization: Bearer <调用密钥>）。管理界面本身不走这个端口。' }));
+    view.appendChild(endpoint);
+
+    // 用法说明
+    view.appendChild(sectionHead('两种发信方式'));
+    view.appendChild(el('div', { class: 'card' },
+      el('div', { class: 'kv-list', style: { margin: '0 calc(-1 * var(--space-4))' } },
+        el('ul', { class: 'kv-list' },
+          el('li', null, el('span', { class: 'kv-key', text: '自动均衡' }),
+            el('div', { class: 'kv-val' }, '不传 from：在可用账号里按「剩余额度加权」挑选（额度多的多发、少的少发）；所有账号都没填额度时严格交替轮询；失败自动换下一个账号，失败账号进入冷却。')),
+          el('li', null, el('span', { class: 'kv-key', text: '指定邮箱' }),
+            el('div', { class: 'kv-val' }, '传 "from": "xxx@163.com"（或账号 ID / 账号名称）：只用这个账号发送，不自动切换。'))))));
+    view.appendChild(el('div', { class: 't-footnote t-secondary', style: { margin: '-8px 0 16px' }, text: '示例请求（自动均衡）：' }));
+    view.appendChild(codeBlock(
+      'curl -X POST "' + base + '/api/v1/send" \\\n' +
+      '  -H "X-API-Key: mgw_你的调用密钥" \\\n' +
+      '  -H "Content-Type: application/json" \\\n' +
+      '  -d \'{"to":"you@qq.com","subject":"服务器告警","text":"磁盘使用率 92%","html":"<p>磁盘使用率 <b>92%</b></p>"}\''
+    ));
+    view.appendChild(el('div', { class: 't-footnote t-secondary', style: { margin: '-8px 0 16px' }, text: '示例请求（指定从某个邮箱发出）：' }));
+    view.appendChild(codeBlock(
+      'curl -X POST "' + base + '/api/v1/send" \\\n' +
+      '  -H "X-API-Key: mgw_你的调用密钥" \\\n' +
+      '  -H "Content-Type: application/json" \\\n' +
+      '  -d \'{"from":"' + (ov.accounts[0] ? ov.accounts[0].email : 'you@163.com') + '","to":["a@qq.com","b@qq.com"],"subject":"每日报告","text":"详见正文"}\''
+    ));
+
+    // 字段表
+    view.appendChild(sectionHead('请求字段'));
+    var fields = el('div', { class: 'list' },
+      el('ul', { class: 'kv-list' },
+        kv('to', '收件人，字符串或数组（也可逗号分隔）', true),
+        kv('subject', '邮件主题', true),
+        kv('text', '纯文本正文；与 html 至少填一个', false),
+        kv('html', 'HTML 正文；与 text 至少填一个', false),
+        kv('from', '指定发件账号：邮箱地址 / 账号 ID / 账号名称（别名 account）；不传则自动均衡', false),
+        kv('from_name', '发件人显示名（可选）', false),
+        kv('cc / bcc', '抄送 / 密送，字符串或数组（可选）', false),
+        kv('attachments', '附件数组 [{filename, content_base64, content_type?}]，总大小 ≤ 10 MB（可选）', false)));
+    view.appendChild(fields);
+    view.appendChild(el('div', { class: 't-footnote t-secondary', style: { margin: '12px 0 4px' }, text: '响应示例：' }));
+    view.appendChild(codeBlock(
+      '{\n' +
+      '  "ok": true,\n' +
+      '  "id": "s_3f8a1c2d9e",\n' +
+      '  "mode": "auto",\n' +
+      '  "account": {"id": "a_1b2c3d4e", "name": "163 主号", "email": "you@163.com"},\n' +
+      '  "message_id": "<...@163.com>",\n' +
+      '  "attempts": [{"account_id": "a_1b2c3d4e", "account_email": "you@163.com", "ok": true, "error": "", "ms": 860}],\n' +
+      '  "quota": {"daily_limit": 50, "today_ok": 3, "remaining": 47}\n' +
+      '}'
+    ));
+    view.appendChild(el('p', { class: 'form-hint' }, '常见错误码：400 参数错误 / account_not_found；401 unauthorized（密钥缺失或无效）；429 quota_exhausted（今日额度都用完）；502 send_failed（尝试的账号全部失败，响应里带 attempts 明细）；503 no_account / all_cooldown。'));
+
+    // 密钥
+    view.appendChild(sectionHead('调用密钥（' + ov.keys.length + '）',
+      el('button', { class: 'btn btn--prominent btn--small', type: 'button', onclick: openKeySheet }, icon('plus'), '新建密钥')));
+    if (!ov.keys.length) {
+      view.appendChild(emptyBlock('key', '还没有调用密钥', '新建一个密钥（形如 mgw_xxxx），脚本调用 /api/v1/send 时放在 X-API-Key 请求头里。',
+        el('button', { class: 'btn btn--prominent', type: 'button', onclick: openKeySheet }, icon('plus'), '新建密钥')));
+      return;
+    }
+    var keyList = el('div', { class: 'list' });
+    ov.keys.forEach(function (k) {
+      var delBtn = el('button', { class: 'btn btn--danger btn--small', type: 'button', 'aria-label': '删除密钥 ' + k.name }, icon('trash'), '删除');
+      delBtn.addEventListener('click', function () {
+        api('keys/' + encodeURIComponent(k.id), { method: 'DELETE' }).then(function () {
+          toast('已删除密钥「' + k.name + '」', 'ok');
+          loadTab('api', false, true);
+        }, function (err) { toast(err.message, 'bad'); });
+      });
+      var sw = el('button', {
+        class: 'switch', type: 'button', role: 'switch', 'aria-checked': k.enabled ? 'true' : 'false', 'aria-label': (k.enabled ? '停用' : '启用') + '密钥 ' + k.name,
+        onclick: function () {
+          var next = !k.enabled;
+          api('keys/' + encodeURIComponent(k.id) + '/toggle', { method: 'POST', body: { enabled: next } }).then(function () {
+            toast(next ? '已启用密钥「' + k.name + '」' : '已停用密钥「' + k.name + '」', 'ok');
+            loadTab('api', false, true);
+          }, function (err) { toast(err.message, 'bad'); });
+        }
+      });
+      var main = el('div', { class: 'row-main' },
+        el('div', { class: 'row-title' }, k.name, ' ', el('span', { class: 'inline-code', text: k.prefix })),
+        el('div', { class: 'row-sub', text: '请求 ' + k.requests + ' · 成功 ' + k.ok + ' · 失败 ' + k.failed + ' · 最近使用 ' + whenText(k.last_used_at) }),
+        el('div', { class: 'row-sub', text: '创建于 ' + fmtTime(k.created_at) }));
+      keyList.appendChild(el('div', { class: 'result-row' }, main,
+        el('div', { class: 'row-end', style: { flexDirection: 'row', alignItems: 'center', gap: '8px' } }, sw, delBtn)));
+    });
+    view.appendChild(keyList);
+  }
+
+  function kv(key, val, required) {
+    return el('li', null,
+      el('span', { class: 'kv-key', text: key }),
+      el('div', { class: 'kv-val' }, val, required ? el('small', { text: '必填' }) : null));
+  }
+
+  function openKeySheet() {
+    var nameIn = inputEl('k-name', { placeholder: '如：青龙通知 / Webhook Hub' });
+    var errBox = el('div', { class: 'field-error', role: 'alert' });
+    var createBtn = el('button', { class: 'btn btn--prominent', type: 'button' }, '创建密钥');
+    var body = [
+      fieldGroup('密钥名称', nameIn, '只是给人看的备注，方便区分用在哪个脚本/服务'),
+      errBox
+    ];
+    createBtn.addEventListener('click', function () {
+      errBox.textContent = '';
+      createBtn.disabled = true;
+      api('keys', { method: 'POST', body: { name: nameIn.value.trim() } }).then(function (res) {
+        loadTab('api', true, true);
+        // 替换成「只显示一次」的展示
+        var reveal = el('div', { class: 'key-reveal' },
+          el('div', { class: 'key-cap', text: '请立即复制保存，关闭后将无法再次查看这个密钥（只能重新创建）' }),
+          el('code', { text: res.item.key }),
+          el('button', { class: 'btn btn--tinted btn--small', type: 'button', onclick: function () { copyText(res.item.key, this); } }, '复制密钥'));
+        openSheet('密钥已创建', [
+          el('div', { class: 'field-hint', style: { marginTop: '0' }, text: '「' + res.item.name + '」的调用密钥：' }),
+          reveal,
+          el('div', { class: 'field-hint', text: '用法：请求头带上 X-API-Key: ' + res.item.key.slice(0, 8) + '…' })
+        ], [el('button', { class: 'btn btn--prominent', type: 'button', onclick: closeSheet }, '我已保存')]);
+      }, function (err) {
+        createBtn.disabled = false;
+        errBox.textContent = err.message || '创建失败';
+      });
+    });
+    openSheet('新建调用密钥', body, [el('button', { class: 'btn btn--plain', type: 'button', onclick: closeSheet }, '取消'), createBtn]);
+  }
+
+  // ----- 设置 -----
+  function renderSettings(view) {
+    clear(view);
+    var d = state.data.settings;
+    if (!d) {
+      view.appendChild(el('div', { class: 'skeleton skeleton--card' }));
+      return;
+    }
+    var st = d.settings;
+    var apiInfo = (state.data.overview && state.data.overview.api) || d.api || {};
+
+    var enabledSw = el('button', { class: 'switch', type: 'button', role: 'switch', 'aria-checked': st.api_enabled ? 'true' : 'false', 'aria-label': '开放独立发信 API 端口' });
+    enabledSw.addEventListener('click', function () { enabledSw.setAttribute('aria-checked', enabledSw.getAttribute('aria-checked') === 'true' ? 'false' : 'true'); });
+    var bindIn = inputEl('s-bind', { value: st.api_bind, placeholder: '0.0.0.0' });
+    var portIn = inputEl('s-port', { value: String(st.api_port), inputmode: 'numeric' });
+    var coolIn = inputEl('s-cool', { value: String(st.cooldown_minutes), inputmode: 'numeric' });
+    var attemptsIn = inputEl('s-attempts', { value: String(st.max_attempts), inputmode: 'numeric' });
+    var urlIn = inputEl('s-url', { value: st.public_url || '', placeholder: '可选，如 http://100.100.10.77:18765' });
+
+    view.appendChild(sectionHead('发信 API 端口'));
+    view.appendChild(el('div', { class: 'card' },
+      el('div', { class: 'form-static', style: { padding: '4px 0 12px' } },
+        el('div', { class: 'static-label' }, el('span', { text: '开放独立发信 API 端口' }), el('small', { text: '关闭后只能经飞牛统一网关调用 /api/v1/send；管理界面不受影响' })),
+        enabledSw),
+      el('div', { class: 'field-row-2' },
+        fieldGroup('监听地址', bindIn, '0.0.0.0 = 局域网/Tailscale 可访问'),
+        fieldGroup('端口', portIn, '1024 ~ 65535')),
+      fieldGroup('对外访问地址（可选）', urlIn, '只用于在「接入」页拼接 curl 示例；不填则自动用当前访问域名 + 端口'),
+      el('div', { class: 'field-hint' }, '当前状态：' + (apiInfo.running ? '运行中 ' + apiInfo.bind + ':' + apiInfo.port : (apiInfo.preview ? '本地预览模式未启动（安装到飞牛后生效）' : (apiInfo.enabled ? '启动失败 ' + (apiInfo.error || '') : '已关闭'))) + '。保存后立即生效，无需重启应用。')));
+
+    view.appendChild(sectionHead('自动均衡与重试'));
+    view.appendChild(el('div', { class: 'card' },
+      el('div', { class: 'field-row-2' },
+        fieldGroup('失败冷却（分钟）', coolIn, '账号发送失败后，自动模式在此时长内不再选它；0 = 不冷却'),
+        fieldGroup('单次最多尝试账号数', attemptsIn, '自动模式下发送失败会自动换下一个账号')),
+      el('p', { class: 'form-hint' }, '均衡规则：已经填了「每日额度」的账号，按今日剩余额度加权（额度多的多发）；没填额度的账号按已知额度账号的平均剩余参与；全部没填额度时严格按账号交替轮换。')));
+
+    var errBox = el('div', { class: 'field-error', role: 'alert' });
+    var saveBtn = el('button', { class: 'btn btn--prominent', type: 'button' }, '保存设置');
+    saveBtn.addEventListener('click', function () {
+      errBox.textContent = '';
+      var payload = {
+        api_enabled: enabledSw.getAttribute('aria-checked') === 'true',
+        api_bind: bindIn.value.trim(),
+        api_port: Number(portIn.value),
+        cooldown_minutes: Number(coolIn.value),
+        max_attempts: Number(attemptsIn.value),
+        public_url: urlIn.value.trim()
+      };
+      if (!payload.api_bind) { errBox.textContent = '请填写监听地址'; return; }
+      if (!payload.api_port || payload.api_port < 1024 || payload.api_port > 65535) { errBox.textContent = '端口应在 1024 ~ 65535 之间'; return; }
+      if (payload.cooldown_minutes < 0 || !isFinite(payload.cooldown_minutes)) { errBox.textContent = '失败冷却应为不小于 0 的整数'; return; }
+      if (payload.max_attempts < 1 || payload.max_attempts > 20) { errBox.textContent = '最多尝试账号数应在 1 ~ 20 之间'; return; }
+      saveBtn.disabled = true;
+      api('settings', { method: 'POST', body: payload }).then(function (res) {
+        saveBtn.disabled = false;
+        state.data.settings = res;
+        state.data.overview = null;
+        toast('设置已保存', 'ok');
+        Promise.all([api('overview').then(function (d2) { state.data.overview = d2; })]).then(function () { renderView(); updateSidebarFoot(); });
+      }, function (err) {
+        saveBtn.disabled = false;
+        errBox.textContent = err.message || '保存失败';
+      });
+    });
+    view.appendChild(saveBtn);
+    view.appendChild(errBox);
+
+    // 快速发信测试
+    view.appendChild(sectionHead('快速发信测试'));
+    var toIn = inputEl('q-to', { placeholder: '收件邮箱，如 you@qq.com', type: 'email' });
+    var subjIn = inputEl('q-subject', { value: '邮件网关测试邮件' });
+    var textIn = el('textarea', { class: 'field', id: 'q-text', placeholder: '正文（留空则发送默认测试内容）' });
+    var modeSel = el('select', { class: 'field', id: 'q-mode', 'aria-label': '发件方式' },
+      el('option', { value: '', text: '自动均衡（推荐先这样测）' }),
+      ((state.data.overview && state.data.overview.accounts) || []).map(function (a) {
+        return el('option', { value: a.id, text: '指定账号：' + a.name + ' · ' + a.email });
+      }));
+    var qResult = el('div', { class: 'field-hint', role: 'status' });
+    var qBtn = el('button', { class: 'btn btn--tinted', type: 'button' }, icon('send'), '发送测试邮件');
+    qBtn.addEventListener('click', function () {
+      var to = toIn.value.trim();
+      if (!to) { qResult.className = 'field-error'; qResult.textContent = '请填写收件邮箱'; return; }
+      qResult.className = 'field-hint';
+      qResult.textContent = '正在发送…';
+      qBtn.disabled = true;
+      var payload = { to: to, subject: subjIn.value.trim() || '邮件网关测试邮件', text: textIn.value || '这是一封来自飞牛「邮件网关」的测试邮件。' };
+      if (modeSel.value) payload.account = modeSel.value;
+      api('actions/send', { method: 'POST', body: payload }).then(function (res) {
+        qBtn.disabled = false;
+        qResult.className = 'field-hint t-ok';
+        qResult.textContent = '发送成功：账号「' + res.account.name + '」(' + res.account.email + ') 发出，共尝试 ' + res.attempts.length + ' 个账号，耗时 ' + res.attempts[res.attempts.length - 1].ms + ' ms';
+        toast('测试邮件已发送', 'ok');
+        state.data.overview = null;
+        api('overview').then(function (d2) { state.data.overview = d2; });
+      }, function (err) {
+        qBtn.disabled = false;
+        qResult.className = 'field-error';
+        qResult.textContent = err.message || '发送失败';
+      });
+    });
+    view.appendChild(el('div', { class: 'card' },
+      fieldGroup('收件邮箱', toIn, ''),
+      fieldGroup('主题', subjIn, ''),
+      fieldGroup('正文', textIn, ''),
+      fieldGroup('发件方式', modeSel, '不指定时按剩余额度加权自动均衡'),
+      qBtn, qResult));
+  }
+
+  // ----- 启动 -----
+  function tick() {
+    if (document.hidden) return;
+    loadTab(state.tab, true, true);
+  }
+
+  function initApp() {
+    state.embedded = isEmbedded();
+    renderShell();
+    if (!location.hash) {
+      try { history.replaceState(null, '', '#/overview'); } catch (e) { /* ignore */ }
+    }
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && state.sheetClose) state.sheetClose();
+    });
+    window.addEventListener('hashchange', function () {
+      var t = tabFromHash();
+      if (t !== state.tab) switchTab(t);
+    });
+    switchTab(tabFromHash());
+    setInterval(tick, REFRESH_MS);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initApp);
+  } else {
+    initApp();
+  }
+})();

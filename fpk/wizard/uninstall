@@ -1,0 +1,21 @@
+[
+  {
+    "stepTitle": "确认卸载",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "卸载会停止邮件网关守护进程、移除应用本体和命令行入口 mail-gateway。默认保留配置、邮箱授权码、调用密钥、统计与发送历史，重新安装后可直接继续使用。"
+      },
+      {
+        "type": "radio",
+        "field": "wizard_delete_data",
+        "label": "数据处理方式",
+        "initValue": "keep",
+        "options": [
+          { "label": "保留数据（推荐，重新安装后可直接继续使用）", "value": "keep" },
+          { "label": "删除所有应用数据（配置、授权码、调用密钥、统计、历史与日志一并清除）", "value": "delete" }
+        ]
+      }
+    ]
+  }
+]

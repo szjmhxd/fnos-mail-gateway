@@ -1,0 +1,14 @@
+{
+  ".url": {
+    "mail-gateway.main": {
+      "title": "邮件网关",
+      "icon": "images/icon_{0}.png",
+      "type": "iframe",
+      "protocol": "",
+      "gatewayPrefix": "/app/mail-gateway",
+      "gatewaySocket": "app.sock",
+      "url": "/app/mail-gateway",
+      "allUsers": true
+    }
+  }
+}

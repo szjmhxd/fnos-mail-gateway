@@ -1,0 +1,14 @@
+appname               = mail-gateway
+version               = 1.0.0
+display_name          = 邮件网关
+desc                  = 把多个公共邮箱（163 / QQ / 139 等）的 SMTP 授权码集中成一个发信池，对外提供「邮箱授权码风格」的发信 API：支持指定邮箱发送，也支持不指定时按今日剩余额度加权自动均衡（额度多的多发、少的少发，没填额度则严格交替轮询），发送失败自动冷却并换下一个账号；按授权码（账号）与调用密钥统计请求数、成功 / 失败次数和最近错误，并可查看发送历史。原生 fnOS 服务（纯 Python 标准库 + 系统自带 python3，不依赖 Docker、不内置数据库），管理界面与飞牛小管家 / 摄像头回放台一样接入飞牛统一网关（Unix Socket，管理界面不占 TCP 端口，登录态由飞牛校验，不需要访问令牌或密码），从飞牛桌面图标在飞牛 Web 弹窗打开，工具栏「独立页面」可在浏览器新标签页独立打开并复用飞牛登录态。发信 API 默认额外监听 18765 端口（X-API-Key 鉴权，可在界面里改端口或关闭，只走飞牛网关也能调用）。
+source                = thirdparty
+maintainer            = 十早九木
+distributor           = 十早九木
+maintainer_url        = https://github.com/szjmhxd/fnos-mail-gateway
+platform              = all
+os_min_version        = 1.1.3100
+desktop_uidir         = ui
+desktop_applaunchname = mail-gateway.main
+ctl_stop              = true
+changelog             = 1.0.0：首个版本。多邮箱授权码池 + 发信 API；支持指定邮箱发送与按剩余额度加权 / 交替轮询自动均衡；失败自动冷却切换；按账号与调用密钥统计请求、成功、失败；Apple HIG 风格管理界面（概览 / 账号 / 记录 / 接入 / 设置，跟随系统深浅色），接入飞牛统一网关并支持独立页面打开；命令行入口 mail-gateway（start / stop / restart / status / --version / --web）。设计参考 tsfoni/SmartRelay 的日额度跟踪与故障切换思路。

@@ -1,0 +1,14 @@
+#!/bin/bash
+# 卸载后：移除命令行入口；按向导选择决定是否删除配置/授权码/统计/日志（默认保留）。
+set -u
+DATA_DIR="${TRIM_PKGVAR:-/var/apps/mail-gateway/var}"
+# 只删除本应用生成的包装脚本（内容包含本应用的脚本名）
+if [ -f /usr/local/bin/mail-gateway ] && grep -q 'mail_gateway.py' /usr/local/bin/mail-gateway 2>/dev/null; then
+  rm -f /usr/local/bin/mail-gateway 2>/dev/null || true
+fi
+if [ "${wizard_delete_data:-keep}" = "delete" ]; then
+  case "${DATA_DIR}" in
+    /var/apps/mail-gateway/*|*/apps/mail-gateway/*|*/@appdata/mail-gateway|*/@appdata/mail-gateway/*) rm -rf "${DATA_DIR}" ;;
+  esac
+fi
+exit 0

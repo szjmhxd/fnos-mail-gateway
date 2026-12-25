@@ -1,0 +1,156 @@
+#!/bin/bash
+# 邮件网关（mail-gateway）—— 飞牛 fnOS 生命周期脚本
+# 约定：start/stop 成功返回 0；status 运行中返回 0，未运行返回 3。
+set -u
+APP_DIR="${TRIM_APPDEST:-/var/apps/mail-gateway/target}"
+DATA_DIR="${TRIM_PKGVAR:-/var/apps/mail-gateway/var}"
+# 管理界面与 /api/v1/* 通过飞牛统一网关访问：只监听 Unix Socket（应用目录与 var 目录各放一个 app.sock）
+GATEWAY_PREFIX="/app/mail-gateway"
+SOCKET_PATHS="${MAIL_GATEWAY_SOCKETS:-${APP_DIR}/app.sock:${DATA_DIR}/app.sock}"
+LOG_DIR="${DATA_DIR}/logs"
+LOG_FILE="${LOG_DIR}/mail-gateway.log"
+LIFECYCLE_LOG="${LOG_DIR}/lifecycle.log"
+PID_FILE="${DATA_DIR}/mail-gateway.pid"
+ENV_FILE="${DATA_DIR}/mail-gateway.env"
+LOGFILE="${TRIM_TEMP_LOGFILE:-/dev/null}"
+SCRIPT="${APP_DIR}/mail_gateway.py"
+mkdir -p "${LOG_DIR}" 2>/dev/null
+
+log() {
+  printf '[%s] %s\n' "$(date '+%F %T')" "$*" >> "${LIFECYCLE_LOG}" 2>/dev/null
+}
+
+report_failure() {
+  {
+    echo "$1"
+    echo ""
+    echo "--- 诊断信息 ---"
+    echo "应用目录: ${APP_DIR}"
+    echo "数据目录: ${DATA_DIR}"
+    echo "统一网关: ${GATEWAY_PREFIX}"
+    echo "Gateway Socket: ${SOCKET_PATHS}"
+    echo "系统架构: $(uname -m)"
+    echo ""
+    echo "--- 最近网关日志（${LOG_FILE}）---"
+    tail -n 40 "${LOG_FILE}" 2>/dev/null || echo "（暂无日志）"
+    echo ""
+    echo "--- 最近生命周期日志（${LIFECYCLE_LOG}）---"
+    tail -n 20 "${LIFECYCLE_LOG}" 2>/dev/null || echo "（暂无日志）"
+  } > "${LOGFILE}"
+}
+
+is_running() {
+  [ -f "${PID_FILE}" ] || return 1
+  local pid
+  pid=$(tr -d '[:space:]' < "${PID_FILE}" 2>/dev/null)
+  [ -n "${pid}" ] || return 1
+  kill -0 "${pid}" 2>/dev/null || return 1
+  # 防止 PID 复用误判：cmdline 里必须包含本应用脚本名
+  tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null | grep -q 'mail_gateway.py' || return 1
+  return 0
+}
+
+start_app() {
+  if is_running; then
+    log "already running (pid $(cat "${PID_FILE}"))"
+    return 0
+  fi
+  local py
+  py="$(command -v python3 2>/dev/null || true)"
+  if [ -z "${py}" ] && [ -x /usr/bin/python3 ]; then
+    py="/usr/bin/python3"
+  fi
+  if [ -z "${py}" ]; then
+    report_failure "未找到 python3，无法启动邮件网关（fnOS 系统自带 /usr/bin/python3）。"
+    return 1
+  fi
+  if [ ! -f "${SCRIPT}" ]; then
+    report_failure "应用文件不完整，缺少 ${SCRIPT}，请重新安装。"
+    return 1
+  fi
+  if [ "$(id -u)" != "0" ]; then
+    report_failure "邮件网关需要以 root 身份运行（config/privilege 的 run-as 应为 root）。当前 uid=$(id -u)。"
+    return 1
+  fi
+  if [ ! -w "${APP_DIR}" ]; then
+    report_failure "应用目录不可写：${APP_DIR}。图形界面需要在该目录创建 app.sock 供飞牛桌面网关反代。"
+    return 1
+  fi
+  if [ ! -f "${ENV_FILE}" ]; then
+    # 兜底：正常情况下 install_callback 已生成默认配置
+    printf '# 邮件网关配置文件（详见 README），推荐在管理界面「设置」里在线修改\nAPI_ENABLED=1\nAPI_BIND=0.0.0.0\nAPI_PORT=18765\nCOOLDOWN_MINUTES=5\nMAX_ATTEMPTS=3\nPUBLIC_URL=\n' > "${ENV_FILE}" 2>/dev/null || true
+    chmod 600 "${ENV_FILE}" 2>/dev/null || true
+  fi
+  log "starting ${SCRIPT} with ${py} as $(id -un 2>/dev/null || echo '?') (uid $(id -u)), gateway ${GATEWAY_PREFIX}, sockets: ${SOCKET_PATHS}"
+  : >> "${LOG_FILE}" 2>/dev/null
+  # 清理上次异常退出遗留的 socket，避免 unix 监听失败
+  IFS=':' read -r -a _socks <<< "${SOCKET_PATHS}"
+  for s in "${_socks[@]}"; do
+    mkdir -p "$(dirname "${s}")" 2>/dev/null
+    rm -f "${s}" 2>/dev/null
+  done
+  # 守护进程：监听飞牛统一网关 unix socket，并按设置（默认开启 18765，API_ENABLED=0 可关闭）监听独立发信 API 端口
+  MAIL_GATEWAY_DATA_DIR="${DATA_DIR}" \
+    TRIM_APPDEST="${APP_DIR}" \
+    TRIM_PKGVAR="${DATA_DIR}" \
+    TZ="${TZ:-Asia/Shanghai}" \
+    nohup "${py}" "${SCRIPT}" --daemon >> "${LOG_FILE}" 2>&1 < /dev/null &
+  echo $! > "${PID_FILE}"
+  local i=0
+  while [ "${i}" -lt 10 ]; do
+    sleep 0.5
+    if is_running; then
+      log "started pid $(cat "${PID_FILE}")"
+      return 0
+    fi
+    i=$((i + 1))
+  done
+  rm -f "${PID_FILE}" 2>/dev/null
+  report_failure "邮件网关守护进程启动后立即退出（详见日志，常见原因：数据目录不可写、Python 版本过低、app.sock 无法创建、18765 端口被占用）。"
+  return 1
+}
+
+stop_app() {
+  if ! is_running; then
+    rm -f "${PID_FILE}" 2>/dev/null
+    IFS=':' read -r -a _socks <<< "${SOCKET_PATHS}"
+    for s in "${_socks[@]}"; do rm -f "${s}" 2>/dev/null; done
+    return 0
+  fi
+  local pid
+  pid=$(tr -d '[:space:]' < "${PID_FILE}")
+  log "stopping pid ${pid}"
+  kill -TERM "${pid}" 2>/dev/null
+  local i=0
+  while kill -0 "${pid}" 2>/dev/null && [ "${i}" -lt 20 ]; do
+    sleep 0.5
+    i=$((i + 1))
+  done
+  if kill -0 "${pid}" 2>/dev/null; then
+    kill -KILL "${pid}" 2>/dev/null
+  fi
+  rm -f "${PID_FILE}" 2>/dev/null
+  IFS=':' read -r -a _socks <<< "${SOCKET_PATHS}"
+  for s in "${_socks[@]}"; do rm -f "${s}" 2>/dev/null; done
+  log "stopped"
+  return 0
+}
+
+case "${1:-}" in
+  start)
+    start_app || exit 1
+    ;;
+  stop)
+    stop_app || exit 1
+    ;;
+  status)
+    if is_running; then
+      exit 0
+    else
+      exit 3
+    fi
+    ;;
+  *)
+    exit 1
+    ;;
+esac

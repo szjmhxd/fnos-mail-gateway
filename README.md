@@ -1,0 +1,272 @@
+# 邮件网关（mail-gateway）for 飞牛 fnOS
+
+原生 fnOS 服务应用（`.fpk`）：把**多个公共邮箱（163 / QQ / 139 等）的 SMTP 授权码集中成一个发信池**，对外只暴露**一条发信 API**。任何脚本或服务（青龙、Webhook Hub、监控告警、签到脚本……）只需要调用它，不用再关心每个邮箱的授权码、额度与谁在发。
+
+- 想从**指定邮箱**发？`from` 传邮箱地址 / 账号 ID / 账号名称。
+- 不指定？**自动均衡**：填了「每日额度」的账号按今日**剩余额度加权**（额度多的多发、少的少发）；没填额度的账号按已知额度账号的平均剩余参与；全都没填就**严格交替轮询**。发送失败自动**冷却**该账号并换下一个，最多尝试 `MAX_ATTEMPTS` 个。
+- 每个授权码（账号）和每个调用密钥都有**请求数 / 成功 / 失败 / 最近错误 / 最近使用时间**统计；另有发送历史（可按账号、成功/失败筛选）。
+- 纯 Python 3 标准库，**不依赖 Docker、不打包数据库**；管理界面接入**飞牛统一网关**（只走 Unix Socket，管理界面不占 TCP 端口、不需要访问令牌或密码），从飞牛桌面图标在飞牛 Web 弹窗打开，工具栏「独立页面」可在浏览器新标签页独立打开并复用飞牛登录态。
+
+> 一句话：它是「**邮箱授权码风格的 API**」——把一堆授权码收进 NAS，然后用一条带密钥的 HTTP 接口代替它们。
+
+---
+
+## 功能特性
+
+- **授权码池**：每个账号保存名称、发件邮箱、SMTP 服务器 / 端口 / 加密方式（SSL / STARTTLS / 不加密）、授权码、发件人显示名、每日额度、启用开关、备注。支持 **测试发送**（真实走一次 SMTP）；授权码过期时在「编辑」里粘贴新的即可，账号 ID 与统计不变。
+- **两种发信模式**
+  - **自动均衡**（不传 `from`）：平滑加权轮询（Smooth Weighted Round-Robin）。权重 = 今日剩余额度；未知额度的账号权重 = 已知额度账号的平均剩余；全部未知时权重都为 1 → 等价于严格交替轮询。只会选「启用、不在冷却、未超今日额度」的账号。
+  - **指定邮箱**（传 `from`）：只用该账号发送，忽略额度与冷却，失败不切换（方便你知道到底是谁的问题）。
+- **失败切换与冷却**：自动模式下某账号 SMTP 失败（连接失败 / 认证失败 / 超时）会记入统计、进入冷却（默认 5 分钟，可设 0 关闭）并立即换下一个账号；全部失败返回 502 并带每个账号的失败原因（`attempts`）。所有账号今日额度用完返回 429（每日 0 点按 `Asia/Shanghai` 自动重置当日计数）；全部在冷却返回 503。
+- **统计**：按授权码统计（今日成功 / 今日失败 / 剩余额度 / 累计请求 / 成功 / 失败 / 成功率 / 最近使用 / 最近错误 / 连续失败 / 冷却截止）；按调用密钥统计（请求 / 成功 / 失败 / 最近使用）；总计（今日成功 / 今日失败 / 累计请求 / 成功 / 失败 / 已知剩余额度）。发送历史最多保留 5000 行（超 4 MB 自动轮转裁剪）。
+- **调用密钥**：`mgw_` + 32 位十六进制；服务端只保存 SHA-256，明文只在创建时显示一次；可启停、删除；请求头 `X-API-Key` 或 `Authorization: Bearer`。
+- **邮件能力**：纯文本 `text` + HTML `html`（同时给则生成 multipart/alternative）、多收件人 `to` / `cc` / `bcc`（字符串、逗号分隔或数组，总数 ≤ 50）、附件 `attachments`（Base64，也接受 `data:...;base64,` 前缀，总大小 ≤ 10 MB）、`from_name` 发件人显示名、UTF-8 主题 / 文件名自动 RFC 2047 编码。SMTP 超时 20 秒，每次尝试独立连接。
+- **管理界面（Apple HIG 风格）**：系统字体栈、语义色、浅色 / 深色跟随系统、≥900px 左侧边栏、窄屏底部标签栏、44px 触控热区；对比度经 `apple-design/scripts/contrast.mjs` 校验（浅色 / 深色全部 ≥ 4.5:1），不加载任何外链字体 / 脚本 / 图片。
+- **两种访问方式**
+  - 管理界面与 `/api/v1/*`：走**飞牛统一网关**（`/app/mail-gateway`，unix socket `app.sock`），登录态由飞牛校验，应用不需要访问令牌或密码。
+  - 独立发信 API 端口（默认 `0.0.0.0:18765`，需要调用密钥）：方便青龙 / 脚本 / 其他设备直接 HTTP 调用；端口、监听地址、开关都能在「设置」里热改，也可以直接关掉（关闭后仍可经飞牛网关调用 `/app/mail-gateway/api/v1/send`）。
+
+## 图形化管理界面
+
+装好后在飞牛桌面点击 **邮件网关** 图标即可在飞牛 Web 弹窗里打开；工具栏「刷新 / 独立页面」随时可用。截图使用演示数据（邮箱已脱敏）。
+
+| 概览 · 浅色 | 概览 · 深色 |
+| --- | --- |
+| ![概览-浅色](docs/screenshots/overview-desktop-light.png) | ![概览-深色](docs/screenshots/overview-desktop-dark.png) |
+| **账号（发件池）** | **添加邮箱账号** |
+| ![账号](docs/screenshots/accounts-desktop-light.png) | ![添加账号](docs/screenshots/account-sheet.png) |
+| **记录（按状态 / 账号筛选）** | **接入（API 说明与调用密钥）** |
+| ![记录](docs/screenshots/logs-failed-desktop-light.png) | ![接入](docs/screenshots/api-desktop-light.png) |
+| **设置（端口、均衡与快速发信测试）** | **手机宽度** |
+| ![设置](docs/screenshots/settings-desktop-light.png) | ![手机宽度](docs/screenshots/overview-mobile-light.png) ![手机宽度-账号](docs/screenshots/accounts-mobile-light.png) |
+
+| 页面 | 能做什么 |
+| --- | --- |
+| **概览** | 今日成功 / 失败、可用账号、已知剩余额度、累计请求；发信 API 与管理界面接入状态；各账号就绪 / 冷却中 / 今日额度已用完 / 已停用状态与今日用量进度条；最近 8 条发送结果 |
+| **账号** | 账号卡片（授权码是否已保存、今日用量进度、累计成功 / 失败 / 成功率 / 最近使用、最近错误）；添加 / 编辑（弹层表单，保存按钮固定在底部）、启用开关、**测试发送**（填收件人真实发一封）、两步确认删除 |
+| **记录** | 全部 / 成功 / 失败分段筛选 + 按账号下拉筛选；每条显示主题、时间、脱敏后的发件人 → 收件人、耗时、结果；失败原因红字展示；「自动均衡 · 尝试了 N 个账号」提示；「加载更多」最多到 1000 条 |
+| **接入** | 发信接口地址与运行状态、两种发信方式说明、自动均衡 / 指定邮箱两条可一键复制的 `curl` 示例、请求字段表、响应示例与错误码说明；调用密钥列表（前缀、请求 / 成功 / 失败、最近使用）与新建密钥（明文只显示一次，可复制） |
+| **设置** | 独立 API 端口开关 / 监听地址 / 端口 / 对外访问地址；失败冷却分钟数与单次最多尝试账号数；保存后立即生效（端口会热重启）；**快速发信测试**（可选自动均衡或指定账号） |
+
+## 安装与首次使用
+
+1. 到 [Releases](../../releases) 下载 `mail-gateway_<版本>_all.fpk`（同时兼容 x86 与 ARM），校验 `SHA256SUMS.txt`。
+2. fnOS 应用中心 → **手动安装** → 选择 `.fpk`。安装完成后会自动创建 `/usr/local/bin/mail-gateway` 命令行入口，并生成默认配置 `/var/apps/mail-gateway/var/mail-gateway.env`。
+3. 在飞牛桌面点击 **邮件网关**，进入「**账号**」页 → **添加账号**：
+   - 163 邮箱：SMTP `smtp.163.com`，端口 `465`，加密 `SSL/TLS`，授权码来自 163 网页版「设置 → POP3/SMTP/IMAP → 开启 SMTP 服务 → 授权码」（约 180 天有效）。「每日额度」按你账号等级填（例如 50），不清楚先填 0。
+   - QQ 邮箱：`smtp.qq.com`，`465`，`SSL/TLS`，授权码来自 QQ 邮箱「设置 → 账号 → POP3/IMAP/SMTP 服务 → 生成授权码」。QQ 邮箱要求 `From` 与登录账号一致（本应用默认如此）。
+   - 139 邮箱：`smtp.139.com`，`465`，`SSL/TLS`。
+   - 保存后点该账号的「**测试发送**」填自己的 QQ 邮箱收一封，确认授权码可用。
+4. 进入「**接入**」页 → **新建密钥** → 复制一次性显示的 `mgw_…` 明文保存好。
+5. 用 `curl` 或脚本调用 `http://<飞牛局域网/Tailscale IP>:18765/api/v1/send`（或在「设置」里换端口 / 关掉端口，改走飞牛网关地址 `http://<飞牛地址>/app/mail-gateway/api/v1/send`）。
+
+> 以 163 发 QQ 为例：先在账号里添加 163（授权码）和 QQ（授权码），QQ 免费额度比 163 高时把 163 的每日额度填小、QQ 填大，不传 `from` 的请求就会自动按剩余额度倾斜；不知道额度就留 0，会按账号交替轮询。
+
+## 发信 API
+
+### 基础信息
+
+| 项目 | 说明 |
+| --- | --- |
+| 独立端口地址（默认） | `http://<NAS IP>:18765`（局域网 / Tailscale；`API_BIND` 默认 `0.0.0.0`，可在设置里改 `127.0.0.1` 或关闭） |
+| 飞牛网关地址 | `http://<飞牛地址>/app/mail-gateway`（飞牛登录态校验，免 Key；也可带 Key 以便计入密钥统计） |
+| 鉴权（独立端口必填） | `X-API-Key: mgw_…` 或 `Authorization: Bearer mgw_…` |
+| 请求格式 | `Content-Type: application/json` 或 `application/x-www-form-urlencoded`（表单里数组字段可用逗号分隔） |
+| 请求体上限 | 16 MB（附件总大小 ≤ 10 MB） |
+| 字符集 | UTF-8 |
+
+### `POST /api/v1/send` — 发送一封邮件
+
+请求字段：
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `to` | 是 | 收件人：字符串、逗号分隔字符串或数组（别名 `recipient` / `recipients`） |
+| `subject` | 是 | 主题，最长 500 字符 |
+| `text` | 二选一 | 纯文本正文 |
+| `html` | 二选一 | HTML 正文；`text` 与 `html` 至少填一个 |
+| `from` | 否 | 指定发件账号：邮箱地址 / 账号 ID / 账号名称（大小写不敏感；别名 `account` / `from_account` / `from_email`）。不传则**自动均衡** |
+| `from_name` | 否 | 发件人显示名（不传时用账号里保存的发件人显示名） |
+| `cc` / `bcc` | 否 | 抄送 / 密送，格式同 `to`；`to + cc + bcc` 总数 ≤ 50 |
+| `attachments` | 否 | 数组，每项 `{ "filename": "a.pdf", "content_base64": "JVBERi0…", "content_type": "application/pdf" }`；`content_base64` 也接受 `data:application/pdf;base64,…` 形式（别名 `content`）；总大小 ≤ 10 MB |
+
+示例 1 · 自动均衡（推荐给通知脚本用）：
+
+```bash
+curl -X POST "http://100.100.10.77:18765/api/v1/send" \
+  -H "X-API-Key: mgw_你的调用密钥" \
+  -H "Content-Type: application/json" \
+  -d '{"to":"you@qq.com","subject":"服务器告警","text":"磁盘使用率 92%","html":"<p>磁盘使用率 <b>92%</b></p>"}'
+```
+
+示例 2 · 指定从某个邮箱发出：
+
+```bash
+curl -X POST "http://100.100.10.77:18765/api/v1/send" \
+  -H "X-API-Key: mgw_你的调用密钥" \
+  -H "Content-Type: application/json" \
+  -d '{"from":"notice@163.com","to":["a@qq.com","b@qq.com"],"subject":"每日报告","text":"详见正文"}'
+```
+
+示例 3 · 带附件 + 抄送（表单方式，适合不容易发 JSON 的脚本）：
+
+```bash
+curl -X POST "http://100.100.10.77:18765/api/v1/send" \
+  -H "X-API-Key: mgw_你的调用密钥" \
+  --data-urlencode "to=you@qq.com" \
+  --data-urlencode "cc=other@qq.com" \
+  --data-urlencode "subject=日报" \
+  --data-urlencode "text=见附件" \
+  --data-urlencode "attachments={\"filename\":\"report.txt\",\"content_base64\":\"aGVsbG8=\"}"
+```
+
+成功响应（HTTP 200）：
+
+```json
+{
+  "ok": true,
+  "id": "s_3f8a1c2d9e",
+  "mode": "auto",
+  "account": {"id": "a_1b2c3d4e", "name": "163 主号", "email": "notice@163.com"},
+  "message_id": "<20261225183000.1234@163.com>",
+  "attempts": [
+    {"account_id": "a_1b2c3d4e", "account_name": "163 主号", "account_email": "notice@163.com", "ok": true, "error": "", "ms": 860}
+  ],
+  "quota": {"daily_limit": 50, "today_ok": 3, "remaining": 47}
+}
+```
+
+- `mode`：`auto`（自动均衡）或 `fixed`（指定邮箱）。
+- `attempts`：按顺序列出本次尝试过的每个账号及结果（自动模式失败切换时会有多条，例如第一条 `ok:false`、第二条 `ok:true`）。
+- `quota`：最终成功账号的今日额度情况；`daily_limit` 为 0 时 `remaining` 为 `null`（不限 / 未知）。
+
+错误响应 `{ "ok": false, "code": "...", "error": "...", "message": "..." }`：
+
+| HTTP | `code` | 含义 / 处理 |
+| --- | --- | --- |
+| 400 | `bad_request` | 参数错误（缺收件人 / 主题 / 正文、地址非法、附件无效或超限、超过 50 个收件人等），`error` / `message` 有具体原因 |
+| 400 | `account_not_found` | `from` 指定的账号不存在（自动模式下找不到会 `bad_request`） |
+| 400 | `account_disabled` | `from` 指定的账号已停用 |
+| 401 | `unauthorized` | 缺少或无效的 `X-API-Key`（独立端口） |
+| 404 | `not_found` | 路径不存在；管理接口只在飞牛网关（或 `--web` 预览）可见，独立端口不可见 |
+| 413 | `payload_too_large` | 请求体超过 16 MB |
+| 429 | `quota_exhausted` | 所有启用账号今日额度都已用完，次日 00:00 自动重置 |
+| 502 | `send_failed` | 尝试过的账号全部发送失败；响应里带 `attempts`（每个账号的 `error`）与 `id`，历史里也有记录 |
+| 503 | `no_account` | 还没有配置任何启用的发件账号 |
+| 503 | `all_cooldown` | 所有账号都在失败冷却中，`message` 会提示大约多少秒后可重试（冷却时长可在设置里改，0 = 不冷却） |
+
+### 其他接口
+
+| 接口 | 鉴权 | 说明 |
+| --- | --- | --- |
+| `GET /api/health` | 否 | `{ "ok": true, "app": "mail-gateway", "version": "1.0.0" }` |
+| `GET /api/v1/accounts` | 独立端口需 Key | 账号列表（不含授权码）与当前统计日 |
+| `GET /api/v1/stats` | 独立端口需 Key | 总计、按账号统计、按密钥统计、已知剩余额度 |
+
+管理接口（仅飞牛网关 / `--web` 预览可见，界面自己在用）：`GET /api/overview`、`GET|POST /api/accounts`、`POST|PUT|DELETE /api/accounts/<id>`、`POST /api/accounts/<id>/test`、`GET|POST /api/keys`、`POST /api/keys/<id>/toggle`、`DELETE /api/keys/<id>`、`GET /api/logs?limit=&account=&status=`、`GET|POST /api/settings`、`POST /api/actions/send`。
+
+## 均衡算法细节
+
+1. 候选账号 = 启用 + 不在冷却 + （`daily_limit > 0` 时 `today_ok < daily_limit`）。
+2. 权重：`daily_limit > 0` → `max(1, daily_limit - today_ok)`（今日额度已满的账号已在第 1 步排除）；`daily_limit == 0` → 所有已知额度账号剩余额度的平均值（至少 1），若没有任何已知额度账号则为 1。
+3. 选号使用平滑加权轮询（与 nginx smooth weighted round-robin 相同）：维护每个账号的 `current += weight`，选 `current` 最大者并把它的 `current -= 总权重`。效果是额度 30 : 10 的两个账号会按 3 : 1 均匀穿插，而不是先连续发 30 封再轮到另一个。
+4. 所有账号额度都为 0（未知）时权重全是 1，选号退化为**严格交替轮询** `A → B → C → A …`。
+5. 发送失败：该账号 `consecutive_fail + 1`、写入冷却截止时间（`COOLDOWN_MINUTES`），自动模式下立刻换下一个候选，最多尝试 `MAX_ATTEMPTS` 个账号；任何一次成功即返回成功，前面的失败都保留在 `attempts` 与历史里。
+6. 指定邮箱模式：只选该账号，忽略额度与冷却，失败不切换（仍会记入统计与历史，并进入冷却供之后的自动模式参考）。
+7. 跨天：任何读写统计的操作都会先检查日期，日期变化（启动脚本已设置 `TZ=Asia/Shanghai`）时清零所有账号与全局的「今日」计数，累计计数与历史保留。
+
+## 配置与数据文件
+
+数据目录 `/var/apps/mail-gateway/var/`：
+
+| 文件 | 说明 |
+| --- | --- |
+| `mail-gateway.env` | 配置：`API_ENABLED=1`、`API_BIND=0.0.0.0`、`API_PORT=18765`、`COOLDOWN_MINUTES=5`、`MAX_ATTEMPTS=3`、`PUBLIC_URL=`（留空自动用访问域名 + 端口）。界面「设置」保存时同步写回并热生效；手动编辑后需重启应用 |
+| `accounts.json` | 发件账号（含 SMTP 授权码原文，权限 600） |
+| `api-keys.json` | 调用密钥（仅 `sha256` 哈希 + 前缀，权限 600） |
+| `stats.json` | 统计（含当日日期、各账号 / 各密钥计数、冷却截止时间） |
+| `history.jsonl` | 发送历史（每行一条 JSON；最多 5000 行，文件超过 4 MB 时裁剪旧记录） |
+| `logs/mail-gateway.log`、`logs/lifecycle.log` | 运行日志与启停日志 |
+
+所有数据文件均为原子写 + `0600` 权限。`--data-dir` 或环境变量 `MAIL_GATEWAY_DATA_DIR` 可改用其它数据目录（调试用），例如 `MAIL_GATEWAY_DATA_DIR=/tmp/mgw mail-gateway --daemon`。
+
+## 命令行
+
+安装后可直接使用 `/usr/local/bin/mail-gateway`：
+
+```bash
+mail-gateway status          # 查看守护进程是否运行（运行返回 0，未运行返回 3）
+mail-gateway restart         # 重启服务
+mail-gateway --version       # 打印版本
+mail-gateway --web --web-port 18080   # 本地预览管理界面（前台运行，Ctrl+C 退出）
+mail-gateway --daemon        # 前台以守护模式运行（日志打印到终端，调试用）
+python3 /var/apps/mail-gateway/target/mail_gateway.py --data-dir /tmp/mgw --web   # 任意数据目录预览
+```
+
+## 安全说明（请务必阅读）
+
+- **SMTP 授权码以原文保存在 `accounts.json`（0600，仅 root 可读）**：服务登录 SMTP 需要原文，无法只存哈希；请限制 NAS 的 SSH / 文件访问权限，不要把数据目录同步到公共位置。界面与接口永远不会回传授权码。
+- **调用密钥只存 SHA-256**，明文只在创建时显示一次；泄露后删除并重建即可。
+- **独立 API 端口（18765）是明文 HTTP**，`X-API-Key` 会以明文经过网络：只建议在局域网 / Tailscale / WireGuard 等可信网络内使用，**不要直接映射到公网**；可把 `API_BIND` 改成 `127.0.0.1`（只允许本机）或在「设置」里关闭该端口，改走飞牛统一网关（由飞牛校验登录态）。
+- 管理界面经飞牛统一网关访问，没有额外密码；能登录飞牛同一用户体系的人都能打开（与摄像头回放台 / 飞牛小管家一致）。
+- 本应用只做「按你配置的授权码通过该邮箱的官方 SMTP 发信」，不会绕过邮箱自身的频率与额度限制；请合理填写每日额度，避免账号被服务商风控。
+
+## 从源码构建与测试
+
+```bash
+# 1. 单元测试（26 个，纯标准库，不需网络；FakeSMTP 替代真实 SMTP）
+python -W ignore -m unittest discover -s tests
+
+# 2. 前端语法检查 + 对比度校验（Apple HIG）
+node --check vendor/app/ui/app.js
+node C:/Users/szjm/.agents/skills/apple-design/scripts/contrast.mjs vendor/app/ui/app.css --tokens references/tokens.md
+
+# 3. 打包 fpk（输出 dist/mail-gateway_<版本>_all.fpk 与 dist/SHA256SUMS.txt）
+node scripts/build-fpk.mjs
+node scripts/build-fpk.mjs --version 1.0.1 --platform all
+
+# 4. 重新生成图标（需要 ffmpeg）
+FFMPEG=/path/to/ffmpeg python scripts/make_icons.py
+```
+
+`scripts/icon_source.png` 由 `scripts/icon_source.svg` 用 Edge/Chrome headless 透明底栅格化（`--default-background-color=00000000 --window-size=1024,1024 --screenshot=...`）得到；`make_icons.py` 用 ffmpeg 的 lanczos 缩放到 64 / 256 并写入 `fpk/ICON.PNG`、`fpk/ICON_256.PNG`、`fpk/ui/images/icon_64.png`、`icon_256.png`。
+
+## 设计参考与致谢
+
+本项目为独立编写（Python 标准库 + 原生前端），**没有复制**以下项目的源码，但在产品与算法设计上参考了它们的公开做法，在此致谢：
+
+| 项目 | 许可证 | 参考点 |
+| --- | --- | --- |
+| [tsfoni/SmartRelay](https://github.com/tsfoni/SmartRelay) | — | SMTP 负载均衡中继的思路：多上游账号池、按日额度跟踪并每日自动重置、额度耗尽用 `452` 拒绝、上游失败自动切换与冷却、结构化日志。本项目把它做成飞牛 fpk，并把入站从 SMTP 换成 HTTP JSON API + 调用密钥统计 |
+| [oreste-abizera/smtp-relay-api](https://github.com/oreste-abizera/smtp-relay-api) | — | 「HTTP → SMTP 桥」的接口形态：用一条 HTTP 接口把邮件提交给后台 SMTP 池 |
+| [knadh/smtppool](https://github.com/knadh/smtppool) | MIT | SMTP 连接池的工程实践（连接复用 / 超时 / 错误分类思路）；本项目为每次尝试新建短连接（单次请求量小、更简单可靠） |
+| [szjmhxd/xiaomi-camera-viewer](https://github.com/szjmhxd/xiaomi-camera-viewer)、[szjmhxd/fnos-port-manager](https://github.com/szjmhxd/fnos-port-manager) | — | 飞牛 fpk 的打包结构、飞牛统一网关（`app.sock` + `gatewayPrefix` + iframe）接入方式、桌面弹窗与「独立页面」打开方式、Apple HIG 风格界面基座 |
+
+## 目录结构
+
+```
+mail-gateway/
+├── vendor/app/
+│   ├── mail_gateway.py          # 后端：账号池 / 均衡 / 发送 / 统计 / 历史 / 配置 / CLI
+│   ├── mail_gateway_web.py      # Web 与 API 层：飞牛网关 unix socket、独立 API 端口、管理接口
+│   └── ui/                      # 管理界面（index.html / app.css / app.js / favicon.svg）
+├── fpk/
+│   ├── manifest                 # appname=mail-gateway，platform=all，ctl_stop=true（无 service_port）
+│   ├── ui/config                # 桌面入口：iframe + 统一网关 /app/mail-gateway
+│   ├── ui/images/               # 桌面图标 64 / 256
+│   ├── config/                  # privilege（run-as root）/ resource
+│   ├── cmd/                     # main / install_* / upgrade_* / uninstall_*
+│   └── wizard/                  # 安装与卸载向导
+├── scripts/
+│   ├── build-fpk.mjs            # 零依赖 fpk 打包器
+│   ├── make_icons.py            # ffmpeg 缩放图标
+│   ├── icon_source.svg / .png   # 图标源图（1024×1024 透明底）
+├── tests/test_core.py           # 26 个 unittest
+├── docs/screenshots/            # README 界面截图
+├── AGENTS.md                    # 开发约定
+└── LICENSE                      # MIT
+```
+
+## License
+
+[MIT](LICENSE) © 2026 十早九木 (szjmhxd)

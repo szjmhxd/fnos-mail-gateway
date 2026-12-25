@@ -1,0 +1,1281 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""邮件网关（mail-gateway）核心：多邮箱授权码池 + 发信 API + 统计。
+
+纯 Python 标准库实现（smtplib / email / http.server / sqlite 均不需要），
+不依赖任何第三方包，也不依赖 Docker。
+
+主要概念：
+- 账号（account）：一个公共邮箱的 SMTP 配置（发件地址、SMTP 服务器、授权码/密码、日额度）。
+- 调用密钥（api key）：发给脚本/服务的凭据（形如 mgw_xxxx），发信 API 用它鉴权。
+- 自动均衡：不指定发件账号时，在可用账号池里按「剩余额度加权」的平滑加权轮询挑选；
+  未设置日额度的账号按已知额度账号的平均剩余参与；所有账号都未设置额度时退化为严格交替轮询。
+- 失败切换：自动模式下某个账号发送失败会进入冷却并换下一个账号重试（最多 MAX_ATTEMPTS 个）。
+- 统计：按账号记录请求/成功/失败/今日成功/最后错误，按调用密钥记录请求/成功/失败，另有发送历史。
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import email.utils
+import hashlib
+import json
+import os
+import re
+import secrets
+import signal
+import smtplib
+import socket
+import ssl
+import sys
+import threading
+import time
+import traceback
+from datetime import datetime
+
+APP_NAME = "mail-gateway"
+APP_VERSION = "1.0.0"
+DEFAULT_API_PORT = 18765
+DEFAULT_API_BIND = "0.0.0.0"
+DEFAULT_COOLDOWN_MINUTES = 5
+DEFAULT_MAX_ATTEMPTS = 3
+SMTP_TIMEOUT = 20
+MAX_RECIPIENTS = 50
+MAX_SUBJECT_LEN = 500
+MAX_ATTACHMENT_TOTAL = 10 * 1024 * 1024
+MAX_HISTORY_LINES = 5000
+HISTORY_ROTATE_BYTES = 4 * 1024 * 1024
+
+EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?)+$")
+SECURITY_MODES = ("ssl", "starttls", "plain")
+
+SETTINGS_ORDER = [
+    ("API_ENABLED", "1", "是否开放独立 TCP 发信 API 端口（1 开 / 0 关；关闭后仍可经飞牛统一网关使用管理界面）"),
+    ("API_BIND", DEFAULT_API_BIND, "发信 API 监听地址（0.0.0.0 = 所有网卡；127.0.0.1 = 仅本机）"),
+    ("API_PORT", str(DEFAULT_API_PORT), "发信 API 监听端口"),
+    ("COOLDOWN_MINUTES", str(DEFAULT_COOLDOWN_MINUTES), "账号发送失败后的冷却时长（分钟），冷却期内自动模式不再选它"),
+    ("MAX_ATTEMPTS", str(DEFAULT_MAX_ATTEMPTS), "自动模式下单次请求最多尝试几个账号（失败自动换下一个）"),
+    ("PUBLIC_URL", "", "可选的对外访问地址（仅用于界面展示 curl 示例，例如 http://100.100.10.77:18765）"),
+]
+SETTINGS_DEFAULTS = {key: default for key, default, _ in SETTINGS_ORDER}
+
+
+# ---------------------------------------------------------------------------
+# 基础工具
+# ---------------------------------------------------------------------------
+def now_ts() -> int:
+    return int(time.time())
+
+
+def today_str() -> str:
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+def fmt_time(ts) -> str:
+    try:
+        ts = int(ts or 0)
+    except (TypeError, ValueError):
+        return ""
+    if ts <= 0:
+        return ""
+    return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def atomic_write_text(path: str, text: str, mode: int = 0o600) -> None:
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
+        fh.flush()
+        try:
+            os.fsync(fh.fileno())
+        except OSError:
+            pass
+    try:
+        os.chmod(tmp, mode)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def atomic_write_json(path: str, obj, mode: int = 0o600) -> None:
+    atomic_write_text(path, json.dumps(obj, ensure_ascii=False, indent=2) + "\n", mode)
+
+
+def read_json(path: str, default):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return default
+
+
+class Logger:
+    """极简日志：写文件 + 同时输出到 stdout（nohup 会重定向到日志文件）。"""
+
+    def __init__(self, log_file: str = "", echo: bool = True):
+        self.path = log_file
+        self.echo = echo
+        self._lock = threading.Lock()
+        if log_file:
+            os.makedirs(os.path.dirname(log_file) or ".", exist_ok=True)
+
+    def __call__(self, msg: str, level: str = "INFO") -> None:
+        line = f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [{level}] {msg}"
+        with self._lock:
+            if self.path:
+                try:
+                    with open(self.path, "a", encoding="utf-8") as fh:
+                        fh.write(line + "\n")
+                except OSError:
+                    pass
+            if self.echo:
+                try:
+                    print(line, flush=True)
+                except OSError:
+                    pass
+
+
+def null_log(_msg: str, _level: str = "INFO") -> None:
+    pass
+
+
+class GatewayError(Exception):
+    """带 HTTP 状态码与错误码的业务错误。"""
+
+    def __init__(self, status: int, code: str, message: str, extra: dict | None = None):
+        super().__init__(message)
+        self.status = int(status)
+        self.code = code
+        self.message = message
+        self.extra = extra or {}
+
+    def to_dict(self) -> dict:
+        data = {"ok": False, "code": self.code, "error": self.message, "message": self.message}
+        data.update(self.extra)
+        return data
+
+
+def _exc_text(exc: Exception) -> str:
+    text = f"{type(exc).__name__}: {exc}"
+    return text[:300]
+
+
+# ---------------------------------------------------------------------------
+# 配置文件（mail-gateway.env）
+# ---------------------------------------------------------------------------
+class Settings:
+    def __init__(self, data_dir: str):
+        self.path = os.path.join(data_dir, "mail-gateway.env")
+        self._values = dict(SETTINGS_DEFAULTS)
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            with open(self.path, "r", encoding="utf-8") as fh:
+                for raw in fh:
+                    line = raw.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    key, _, value = line.partition("=")
+                    key = key.strip()
+                    value = value.strip()
+                    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                        value = value[1:-1]
+                    if key:
+                        self._values[key] = value
+        except OSError:
+            pass
+        if not os.path.exists(self.path):
+            self._write()
+
+    def _write(self) -> None:
+        lines = [
+            "# 邮件网关（mail-gateway）配置文件",
+            "# 可在管理界面「设置」里在线修改；手动编辑本文件后需在应用中心重启本应用。",
+            "",
+        ]
+        for key, default, comment in SETTINGS_ORDER:
+            lines.append(f"# {comment}")
+            lines.append(f"{key}={self._values.get(key, default)}")
+            lines.append("")
+        atomic_write_text(self.path, "\n".join(lines).rstrip("\n") + "\n", 0o600)
+
+    def get(self, key: str, default: str = "") -> str:
+        value = self._values.get(key)
+        if value is None:
+            return default
+        return str(value)
+
+    def int(self, key: str, default: int = 0) -> int:
+        try:
+            return int(str(self.get(key, "")).strip())
+        except (TypeError, ValueError):
+            return default
+
+    def bool(self, key: str, default: bool = False) -> bool:
+        raw = str(self.get(key, "")).strip().lower()
+        if raw in ("1", "true", "yes", "on"):
+            return True
+        if raw in ("0", "false", "no", "off"):
+            return False
+        return default
+
+    def update(self, values: dict) -> None:
+        for key, _default, _comment in SETTINGS_ORDER:
+            if key in values:
+                self._values[key] = values[key]
+        self._write()
+
+
+# ---------------------------------------------------------------------------
+# 地址与参数校验
+# ---------------------------------------------------------------------------
+def _clean_addr(addr: str) -> str:
+    return (addr or "").strip()
+
+
+def is_valid_email(addr: str) -> bool:
+    return bool(EMAIL_RE.match(_clean_addr(addr)))
+
+
+def parse_addr_list(value, field: str, required: bool = False) -> list[str]:
+    """把 str（逗号/分号分隔，支持 "Name <a@b>"）或 list 解析成去重后的地址列表。"""
+    if value is None:
+        items: list[str] = []
+    elif isinstance(value, str):
+        items = [part for part in re.split(r"[,;]", value) if part.strip()]
+    elif isinstance(value, (list, tuple)):
+        items = [str(v) for v in value if str(v).strip()]
+    else:
+        raise GatewayError(400, "bad_request", f"{field} 应为邮箱地址字符串或字符串数组")
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        pairs = email.utils.getaddresses([item])
+        for _name, addr in pairs:
+            addr = _clean_addr(addr)
+            if not addr:
+                continue
+            if not is_valid_email(addr):
+                raise GatewayError(400, "bad_request", f"{field} 中的邮箱地址无效：{addr}")
+            low = addr.lower()
+            if low not in seen:
+                seen.add(low)
+                out.append(addr)
+    if required and not out:
+        raise GatewayError(400, "bad_request", f"缺少收件人 {field}")
+    if len(out) > MAX_RECIPIENTS:
+        raise GatewayError(400, "bad_request", f"{field} 最多 {MAX_RECIPIENTS} 个收件人")
+    return out
+
+
+def _as_int(value, field: str, minimum: int, maximum: int) -> int:
+    if isinstance(value, bool):
+        raise GatewayError(400, "bad_request", f"{field} 应为整数")
+    try:
+        num = int(str(value).strip())
+    except (TypeError, ValueError):
+        raise GatewayError(400, "bad_request", f"{field} 应为整数")
+    if num < minimum or num > maximum:
+        raise GatewayError(400, "bad_request", f"{field} 取值范围 {minimum} ~ {maximum}")
+    return num
+
+
+def _as_bool(value, default: bool = True) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    raw = str(value).strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off", ""):
+        return False
+    return bool(value)
+
+
+def _short_text(value, field: str, max_len: int = 120) -> str:
+    text = "" if value is None else str(value)
+    text = text.replace("\r", " ").replace("\n", " ").strip()
+    if len(text) > max_len:
+        raise GatewayError(400, "bad_request", f"{field} 最长 {max_len} 个字符")
+    return text
+
+
+# ---------------------------------------------------------------------------
+# 网关主体
+# ---------------------------------------------------------------------------
+class Gateway:
+    def __init__(self, data_dir: str, log=null_log):
+        self.data_dir = data_dir
+        self.log = log
+        os.makedirs(data_dir, exist_ok=True)
+        self.settings = Settings(data_dir)
+        self.accounts_path = os.path.join(data_dir, "accounts.json")
+        self.stats_path = os.path.join(data_dir, "stats.json")
+        self.keys_path = os.path.join(data_dir, "api-keys.json")
+        self.history_path = os.path.join(data_dir, "history.jsonl")
+        self._lock = threading.RLock()
+        self._accounts: list[dict] = self._load_accounts()
+        self._stats: dict = self._load_stats()
+        self._keys: list[dict] = self._load_keys()
+        self._rr: dict[str, int] = {}  # 平滑加权轮询的当前权重（内存态，重启清零即可）
+        self.api_status = {"running": False, "enabled": self.settings.bool("API_ENABLED", True),
+                           "bind": self.settings.get("API_BIND", DEFAULT_API_BIND) or DEFAULT_API_BIND,
+                           "port": self.settings.int("API_PORT", DEFAULT_API_PORT) or DEFAULT_API_PORT,
+                           "error": ""}
+        self._roll_day()
+
+    # ------------------------- 持久化 -------------------------
+    def _load_accounts(self) -> list[dict]:
+        data = read_json(self.accounts_path, {"accounts": []})
+        items = data.get("accounts") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            return []
+        out = []
+        for item in items:
+            if isinstance(item, dict) and item.get("id") and item.get("email"):
+                out.append(item)
+        return out
+
+    def _load_stats(self) -> dict:
+        data = read_json(self.stats_path, {})
+        if not isinstance(data, dict):
+            data = {}
+        data.setdefault("day", "")
+        data.setdefault("today_ok", 0)
+        data.setdefault("today_failed", 0)
+        totals = data.get("totals")
+        if not isinstance(totals, dict):
+            totals = data["totals"] = {}
+        for key in ("requests", "ok", "failed"):
+            totals[key] = int(totals.get(key, 0) or 0)
+        for bucket in ("accounts", "keys"):
+            if not isinstance(data.get(bucket), dict):
+                data[bucket] = {}
+        data["today_ok"] = int(data.get("today_ok", 0) or 0)
+        data["today_failed"] = int(data.get("today_failed", 0) or 0)
+        return data
+
+    def _load_keys(self) -> list[dict]:
+        data = read_json(self.keys_path, {"keys": []})
+        items = data.get("keys") if isinstance(data, dict) else None
+        return [k for k in (items or []) if isinstance(k, dict) and k.get("id") and k.get("hash")]
+
+    def _save_accounts(self) -> None:
+        atomic_write_json(self.accounts_path, {"accounts": self._accounts}, 0o600)
+
+    def _save_stats(self) -> None:
+        atomic_write_json(self.stats_path, self._stats, 0o600)
+
+    def _save_keys(self) -> None:
+        atomic_write_json(self.keys_path, {"keys": self._keys}, 0o600)
+
+    def _astat(self, account_id: str) -> dict:
+        table = self._stats["accounts"]
+        st = table.get(account_id)
+        if not isinstance(st, dict):
+            st = table[account_id] = {}
+        for key in ("today_ok", "today_fail", "requests", "ok", "failed", "last_used_at", "last_ok_at",
+                    "last_error_at", "cooldown_until", "consecutive_fail"):
+            st.setdefault(key, 0)
+        st.setdefault("last_error", "")
+        return st
+
+    def _kstat(self, key_id: str) -> dict:
+        table = self._stats["keys"]
+        st = table.get(key_id)
+        if not isinstance(st, dict):
+            st = table[key_id] = {}
+        for key in ("requests", "ok", "failed", "last_used_at"):
+            st.setdefault(key, 0)
+        return st
+
+    def _roll_day(self) -> None:
+        today = today_str()
+        if self._stats.get("day") != today:
+            self._stats["day"] = today
+            for st in self._stats["accounts"].values():
+                st["today_ok"] = 0
+                st["today_fail"] = 0
+            self._stats["today_ok"] = 0
+            self._stats["today_failed"] = 0
+            self._save_stats()
+
+    # ------------------------- 账号管理 -------------------------
+    def _validate_account(self, payload: dict, existing: dict | None = None) -> dict:
+        base = dict(existing or {})
+        if "email" in payload or not base.get("email"):
+            email_addr = _clean_addr(payload.get("email", base.get("email", "")))
+            if not is_valid_email(email_addr):
+                raise GatewayError(400, "bad_request", "发件邮箱地址格式不正确")
+            base["email"] = email_addr
+        if "name" in payload or not base.get("name"):
+            name = _short_text(payload.get("name", base.get("name", "")) or base["email"].split("@")[0], "账号名称", 60)
+            base["name"] = name or base["email"]
+        if "smtp_host" in payload or not base.get("smtp_host"):
+            host = _short_text(payload.get("smtp_host", base.get("smtp_host", "")), "SMTP 服务器", 120)
+            if not host or any(ch.isspace() for ch in host):
+                raise GatewayError(400, "bad_request", "请填写 SMTP 服务器地址（如 smtp.163.com）")
+            base["smtp_host"] = host
+        if "security" in payload or not base.get("security"):
+            sec = str(payload.get("security", base.get("security", "ssl")) or "ssl").strip().lower()
+            if sec not in SECURITY_MODES:
+                raise GatewayError(400, "bad_request", "加密方式只能是 ssl / starttls / plain")
+            base["security"] = sec
+        if "smtp_port" in payload or not base.get("smtp_port"):
+            default_port = {"ssl": 465, "starttls": 587, "plain": 25}.get(base.get("security", "ssl"), 465)
+            raw_port = payload.get("smtp_port", base.get("smtp_port", default_port))
+            if raw_port in (None, ""):
+                raw_port = default_port
+            base["smtp_port"] = _as_int(raw_port, "SMTP 端口", 1, 65535)
+        if "username" in payload or not base.get("username"):
+            username = _short_text(payload.get("username", base.get("username", "")) or base["email"], "SMTP 用户名", 120)
+            base["username"] = username or base["email"]
+        if "password" in payload:
+            pwd = payload.get("password")
+            pwd = "" if pwd is None else str(pwd).strip()
+            if pwd:
+                base["password"] = pwd
+        base.setdefault("password", "")
+        if "from_name" in payload or "from_name" not in base:
+            base["from_name"] = _short_text(payload.get("from_name", base.get("from_name", "")), "发件人显示名", 60)
+        if "daily_limit" in payload or "daily_limit" not in base:
+            raw_limit = payload.get("daily_limit", base.get("daily_limit", 0))
+            base["daily_limit"] = 0 if raw_limit in (None, "") else _as_int(raw_limit, "每日额度", 0, 1000000)
+        if "enabled" in payload or "enabled" not in base:
+            base["enabled"] = _as_bool(payload.get("enabled", base.get("enabled", True)), True)
+        if "remark" in payload or "remark" not in base:
+            base["remark"] = _short_text(payload.get("remark", base.get("remark", "")), "备注", 200)
+        return base
+
+    def add_account(self, payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            raise GatewayError(400, "bad_request", "请求体应为 JSON 对象")
+        with self._lock:
+            acc = self._validate_account(payload)
+            existing_ids = {a["id"] for a in self._accounts}
+            aid = "a_" + secrets.token_hex(4)
+            while aid in existing_ids:
+                aid = "a_" + secrets.token_hex(4)
+            acc["id"] = aid
+            acc["created_at"] = now_ts()
+            acc["updated_at"] = acc["created_at"]
+            self._accounts.append(acc)
+            self._save_accounts()
+            self.log(f"新增发件账号 {acc['name']} <{acc['email']}> ({aid})，SMTP {acc['smtp_host']}:{acc['smtp_port']} {acc['security']}")
+            return self.public_account(acc)
+
+    def _find_account(self, account_id: str) -> dict:
+        for acc in self._accounts:
+            if acc["id"] == account_id:
+                return acc
+        raise GatewayError(404, "account_not_found", "账号不存在")
+
+    def update_account(self, account_id: str, payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            raise GatewayError(400, "bad_request", "请求体应为 JSON 对象")
+        with self._lock:
+            acc = self._find_account(account_id)
+            updated = self._validate_account(payload, acc)
+            keep_fields = ("id", "created_at")
+            for key in keep_fields:
+                updated[key] = acc[key]
+            updated["updated_at"] = now_ts()
+            # 认证信息或服务器变化时清掉失败冷却，方便改完立刻重试
+            cred_changed = any(
+                updated.get(k) != acc.get(k) for k in ("smtp_host", "smtp_port", "security", "username", "password")
+            )
+            if cred_changed:
+                st = self._astat(account_id)
+                st["cooldown_until"] = 0
+                st["consecutive_fail"] = 0
+                self._save_stats()
+            idx = self._accounts.index(acc)
+            self._accounts[idx] = updated
+            self._save_accounts()
+            self.log(f"更新发件账号 {updated['name']} <{updated['email']}> ({account_id})")
+            return self.public_account(updated)
+
+    def delete_account(self, account_id: str) -> dict:
+        with self._lock:
+            acc = self._find_account(account_id)
+            self._accounts.remove(acc)
+            self._stats["accounts"].pop(account_id, None)
+            self._rr.pop(account_id, None)
+            self._save_accounts()
+            self._save_stats()
+            self.log(f"删除发件账号 {acc['name']} <{acc['email']}> ({account_id})")
+            return {"ok": True, "deleted": account_id}
+
+    def public_account(self, acc: dict) -> dict:
+        st = self._stats["accounts"].get(acc["id"], {})
+        limit = int(acc.get("daily_limit") or 0)
+        today_ok = int(st.get("today_ok", 0))
+        now = now_ts()
+        cooldown_until = int(st.get("cooldown_until", 0) or 0)
+        in_cooldown = cooldown_until > now
+        remaining = max(0, limit - today_ok) if limit > 0 else None
+        if not acc.get("enabled", True):
+            status = "disabled"
+        elif in_cooldown:
+            status = "cooldown"
+        elif limit > 0 and today_ok >= limit:
+            status = "quota_exhausted"
+        else:
+            status = "ready"
+        return {
+            "id": acc["id"],
+            "name": acc.get("name", ""),
+            "email": acc.get("email", ""),
+            "smtp_host": acc.get("smtp_host", ""),
+            "smtp_port": int(acc.get("smtp_port") or 0),
+            "security": acc.get("security", "ssl"),
+            "username": acc.get("username", ""),
+            "from_name": acc.get("from_name", ""),
+            "daily_limit": limit,
+            "enabled": bool(acc.get("enabled", True)),
+            "remark": acc.get("remark", ""),
+            "created_at": int(acc.get("created_at", 0) or 0),
+            "updated_at": int(acc.get("updated_at", 0) or 0),
+            "has_password": bool(acc.get("password")),
+            "status": status,
+            "stats": {
+                "today_ok": today_ok,
+                "today_fail": int(st.get("today_fail", 0)),
+                "remaining": remaining,
+                "requests": int(st.get("requests", 0)),
+                "ok": int(st.get("ok", 0)),
+                "failed": int(st.get("failed", 0)),
+                "last_used_at": int(st.get("last_used_at", 0)),
+                "last_ok_at": int(st.get("last_ok_at", 0)),
+                "last_error": st.get("last_error", ""),
+                "last_error_at": int(st.get("last_error_at", 0)),
+                "consecutive_fail": int(st.get("consecutive_fail", 0)),
+                "cooldown_until": cooldown_until if in_cooldown else 0,
+            },
+        }
+
+    def list_accounts(self) -> list[dict]:
+        with self._lock:
+            self._roll_day()
+            return [self.public_account(a) for a in self._accounts]
+
+    # ------------------------- 调用密钥 -------------------------
+    def public_key(self, rec: dict) -> dict:
+        st = self._stats["keys"].get(rec["id"], {})
+        return {
+            "id": rec["id"],
+            "name": rec.get("name", ""),
+            "prefix": rec.get("prefix", ""),
+            "enabled": bool(rec.get("enabled", True)),
+            "created_at": int(rec.get("created_at", 0) or 0),
+            "last_used_at": int(st.get("last_used_at", 0) or 0),
+            "requests": int(st.get("requests", 0)),
+            "ok": int(st.get("ok", 0)),
+            "failed": int(st.get("failed", 0)),
+        }
+
+    def list_keys(self) -> list[dict]:
+        with self._lock:
+            return [self.public_key(k) for k in self._keys]
+
+    def create_key(self, payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            payload = {}
+        with self._lock:
+            name = _short_text(payload.get("name", ""), "密钥名称", 60) or "未命名密钥"
+            plain = "mgw_" + secrets.token_hex(16)
+            existing = {k["id"] for k in self._keys}
+            kid = "k_" + secrets.token_hex(4)
+            while kid in existing:
+                kid = "k_" + secrets.token_hex(4)
+            rec = {
+                "id": kid,
+                "name": name,
+                "prefix": plain[:10] + "…",
+                "hash": hashlib.sha256(plain.encode("utf-8")).hexdigest(),
+                "enabled": True,
+                "created_at": now_ts(),
+            }
+            self._keys.append(rec)
+            self._save_keys()
+            self.log(f"新建调用密钥「{name}」({kid})，前缀 {rec['prefix']}")
+            result = self.public_key(rec)
+            result["key"] = plain  # 明文只在创建时返回一次
+            return result
+
+    def delete_key(self, key_id: str) -> dict:
+        with self._lock:
+            for rec in self._keys:
+                if rec["id"] == key_id:
+                    self._keys.remove(rec)
+                    self._stats["keys"].pop(key_id, None)
+                    self._save_keys()
+                    self._save_stats()
+                    self.log(f"删除调用密钥「{rec.get('name', '')}」({key_id})")
+                    return {"ok": True, "deleted": key_id}
+        raise GatewayError(404, "key_not_found", "密钥不存在")
+
+    def toggle_key(self, key_id: str, enabled) -> dict:
+        with self._lock:
+            for rec in self._keys:
+                if rec["id"] == key_id:
+                    rec["enabled"] = _as_bool(enabled, True)
+                    self._save_keys()
+                    return {"ok": True, "item": self.public_key(rec)}
+        raise GatewayError(404, "key_not_found", "密钥不存在")
+
+    def verify_key(self, plain: str) -> dict | None:
+        plain = (plain or "").strip()
+        if not plain:
+            return None
+        digest = hashlib.sha256(plain.encode("utf-8")).hexdigest()
+        with self._lock:
+            for rec in self._keys:
+                if rec.get("enabled", True) and hmac_compare(digest, rec.get("hash", "")):
+                    return rec
+        return None
+
+    # ------------------------- 选号与均衡 -------------------------
+    def _eligible(self, exclude: set[str] | None = None):
+        exclude = exclude or set()
+        now = now_ts()
+        out: list[dict] = []
+        reasons = {"disabled": 0, "cooldown": 0, "quota": 0}
+        for acc in self._accounts:
+            st = self._astat(acc["id"])
+            if not acc.get("enabled", True):
+                reasons["disabled"] += 1
+                continue
+            if acc["id"] in exclude:
+                continue
+            if int(st.get("cooldown_until", 0) or 0) > now:
+                reasons["cooldown"] += 1
+                continue
+            limit = int(acc.get("daily_limit") or 0)
+            if limit > 0 and int(st.get("today_ok", 0)) >= limit:
+                reasons["quota"] += 1
+                continue
+            out.append(acc)
+        return out, reasons
+
+    def _weights(self, cands: list[dict]) -> dict[str, int]:
+        known: list[int] = []
+        for acc in cands:
+            limit = int(acc.get("daily_limit") or 0)
+            if limit > 0:
+                remaining = limit - int(self._astat(acc["id"]).get("today_ok", 0))
+                known.append(max(1, remaining))
+        avg_unknown = max(1, round(sum(known) / len(known))) if known else 1
+        weights: dict[str, int] = {}
+        for acc in cands:
+            limit = int(acc.get("daily_limit") or 0)
+            if limit > 0:
+                weights[acc["id"]] = max(1, limit - int(self._astat(acc["id"]).get("today_ok", 0)))
+            else:
+                weights[acc["id"]] = avg_unknown if known else 1
+        return weights
+
+    def _pick(self, cands: list[dict]) -> dict:
+        """平滑加权轮询：额度多的账号按剩余额度比例被选中；额度全未知时等价于严格交替轮询。"""
+        weights = self._weights(cands)
+        total = sum(weights.values())
+        best = cands[0]
+        best_val = None
+        for acc in cands:
+            cur = self._rr.get(acc["id"], 0) + weights[acc["id"]]
+            self._rr[acc["id"]] = cur
+            if best_val is None or cur > best_val:
+                best_val = cur
+                best = acc
+        self._rr[best["id"]] = self._rr.get(best["id"], 0) - total
+        return best
+
+    def resolve_account(self, ref: str) -> dict | None:
+        ref = str(ref or "").strip()
+        if not ref:
+            return None
+        low = ref.lower()
+        for acc in self._accounts:
+            if acc["id"] == ref:
+                return acc
+        for acc in self._accounts:
+            if acc.get("email", "").lower() == low:
+                return acc
+        for acc in self._accounts:
+            if (acc.get("name") or "").strip().lower() == low:
+                return acc
+        return None
+
+    # ------------------------- 发送参数处理 -------------------------
+    def _normalize_send(self, raw: dict) -> dict:
+        if not isinstance(raw, dict):
+            raise GatewayError(400, "bad_request", "请求体应为 JSON 对象")
+        to = parse_addr_list(raw.get("to", raw.get("recipient", raw.get("recipients"))), "to", required=True)
+        cc = parse_addr_list(raw.get("cc"), "cc")
+        bcc = parse_addr_list(raw.get("bcc"), "bcc")
+        if len(to) + len(cc) + len(bcc) > MAX_RECIPIENTS:
+            raise GatewayError(400, "bad_request", f"收件人总数最多 {MAX_RECIPIENTS} 个")
+        subject = _short_text(raw.get("subject", ""), "subject", MAX_SUBJECT_LEN)
+        if not subject:
+            raise GatewayError(400, "bad_request", "缺少邮件主题 subject")
+        text = raw.get("text")
+        html = raw.get("html")
+        if text is not None and not isinstance(text, str):
+            text = str(text)
+        if html is not None and not isinstance(html, str):
+            html = str(html)
+        if text is not None and not text.strip():
+            text = None
+        if html is not None and not html.strip():
+            html = None
+        if text is None and html is None:
+            raise GatewayError(400, "bad_request", "text 与 html 至少填一个（邮件正文）")
+
+        ref = raw.get("from") or raw.get("account") or raw.get("from_account") or raw.get("from_email") or ""
+        ref = str(ref).strip()
+
+        from_name = raw.get("from_name", raw.get("sender_name"))
+        from_name = None if from_name is None else _short_text(from_name, "from_name", 60)
+
+        attachments: list[dict] = []
+        total = 0
+        raw_atts = raw.get("attachments") or []
+        if not isinstance(raw_atts, list):
+            raise GatewayError(400, "bad_request", "attachments 应为数组")
+        for idx, att in enumerate(raw_atts):
+            if not isinstance(att, dict):
+                raise GatewayError(400, "bad_request", f"第 {idx + 1} 个附件格式不正确")
+            filename = _short_text(att.get("filename") or f"attachment-{idx + 1}", "附件文件名", 200) or f"attachment-{idx + 1}"
+            b64 = att.get("content_base64")
+            if b64 is None:
+                b64 = att.get("content")
+            if not isinstance(b64, str) or not b64.strip():
+                raise GatewayError(400, "bad_request", f"附件 {filename} 缺少 content_base64")
+            cleaned = b64.strip()
+            if cleaned.lower().startswith("data:") and "," in cleaned:
+                cleaned = cleaned.split(",", 1)[1]  # 允许直接贴 data URL
+            cleaned = re.sub(r"\s+", "", cleaned)
+            try:
+                data = base64.b64decode(cleaned, validate=True)
+            except Exception:  # noqa: BLE001
+                raise GatewayError(400, "bad_request", f"附件 {filename} 不是有效的 Base64")
+            if not cleaned:
+                raise GatewayError(400, "bad_request", f"附件 {filename} 内容为空")
+            total += len(data)
+            if total > MAX_ATTACHMENT_TOTAL:
+                raise GatewayError(400, "bad_request", "附件总大小不能超过 10 MB")
+            ctype = str(att.get("content_type") or "application/octet-stream").strip().lower()
+            if "/" not in ctype:
+                ctype = "application/octet-stream"
+            attachments.append({"filename": filename, "data": data, "content_type": ctype})
+
+        return {
+            "to": to, "cc": cc, "bcc": bcc, "subject": subject,
+            "text": text, "html": html, "account_ref": ref,
+            "from_name": from_name, "attachments": attachments,
+        }
+
+    # ------------------------- 真正的 SMTP 发送 -------------------------
+    def _smtp_send(self, acc: dict, p: dict):
+        """返回 (ok, message_id, error_text)。任何异常都转成可读的错误字符串。"""
+        host = (acc.get("smtp_host") or "").strip()
+        port = int(acc.get("smtp_port") or 0)
+        sec = acc.get("security") or "ssl"
+        username = acc.get("username") or acc.get("email") or ""
+        password = acc.get("password") or ""
+        sender = acc.get("email") or ""
+        if not host or not port:
+            return False, "", "账号缺少 SMTP 服务器或端口"
+        if not password:
+            return False, "", "账号未填写授权码/密码"
+
+        from email.message import EmailMessage
+
+        msg = EmailMessage()
+        from_name = p.get("from_name")
+        if from_name is None:
+            from_name = acc.get("from_name") or ""
+        msg["From"] = email.utils.formataddr((from_name, sender)) if from_name else sender
+        msg["To"] = ", ".join(p["to"])
+        if p.get("cc"):
+            msg["Cc"] = ", ".join(p["cc"])
+        msg["Subject"] = p["subject"]
+        msg["Date"] = email.utils.formatdate(localtime=True)
+        domain = sender.split("@")[-1] if "@" in sender else "localhost"
+        msg["Message-ID"] = email.utils.make_msgid(domain=domain)
+
+        text, html = p.get("text"), p.get("html")
+        if text is not None:
+            msg.set_content(text)
+        else:
+            plain = re.sub(r"<[^>]+>", " ", html or "")
+            plain = re.sub(r"\s+", " ", plain).strip() or " "
+            msg.set_content(plain)
+        if html is not None:
+            msg.add_alternative(html, subtype="html")
+        for att in p.get("attachments") or []:
+            maintype, _, subtype = att["content_type"].partition("/")
+            msg.add_attachment(att["data"], maintype=maintype or "application", subtype=subtype or "octet-stream",
+                               filename=att["filename"])
+
+        rcpts = p["to"] + p.get("cc", []) + p.get("bcc", [])
+        server = None
+        try:
+            ctx = ssl.create_default_context()
+            if sec == "ssl":
+                server = smtplib.SMTP_SSL(host, port, timeout=SMTP_TIMEOUT, context=ctx)
+            else:
+                server = smtplib.SMTP(host, port, timeout=SMTP_TIMEOUT)
+                server.ehlo()
+                if sec == "starttls":
+                    server.starttls(context=ctx)
+                    server.ehlo()
+            if username:
+                server.login(username, password)
+            server.send_message(msg, from_addr=sender, to_addrs=rcpts)
+            return True, msg.get("Message-ID", ""), ""
+        except smtplib.SMTPAuthenticationError as exc:
+            return False, "", f"SMTP 认证失败（授权码/密码错误或已失效）：{_exc_text(exc)}"
+        except smtplib.SMTPRecipientsRefused as exc:
+            return False, "", f"收件人被拒收：{_exc_text(exc)}"
+        except smtplib.SMTPSenderRefused as exc:
+            return False, "", f"发件人被拒（常见于 From 与登录账号不一致或账号受限）：{_exc_text(exc)}"
+        except smtplib.SMTPResponseException as exc:
+            detail = exc.smtp_error
+            if isinstance(detail, bytes):
+                detail = detail.decode("utf-8", "replace")
+            return False, "", f"SMTP 服务器拒绝（{exc.smtp_code}）：{detail}"
+        except (socket.timeout, TimeoutError):
+            return False, "", f"连接 SMTP 服务器超时（{host}:{port}）"
+        except ssl.SSLError as exc:
+            return False, "", f"SSL/TLS 握手失败（检查端口与加密方式是否匹配）：{_exc_text(exc)}"
+        except smtplib.SMTPException as exc:
+            return False, "", f"SMTP 错误：{_exc_text(exc)}"
+        except OSError as exc:
+            return False, "", f"无法连接 SMTP 服务器 {host}:{port}：{_exc_text(exc)}"
+        finally:
+            if server is not None:
+                try:
+                    server.quit()
+                except Exception:  # noqa: BLE001
+                    try:
+                        server.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+    # ------------------------- 发送主流程 -------------------------
+    def send(self, params: dict, api_key: dict | None = None, source: str = "api") -> dict:
+        p = self._normalize_send(params)
+        fixed_account = None
+        with self._lock:
+            self._roll_day()
+            ref = p["account_ref"]
+            if ref:
+                acc = self.resolve_account(ref)
+                if acc is None:
+                    raise GatewayError(400, "account_not_found", f"找不到指定发件账号：{ref}")
+                if not acc.get("enabled", True):
+                    raise GatewayError(400, "account_disabled", f"指定账号已停用：{acc['name']}")
+                fixed_account = acc
+                mode = "fixed"
+                max_attempts = 1
+            else:
+                mode = "auto"
+                max_attempts = self.settings.int("MAX_ATTEMPTS", DEFAULT_MAX_ATTEMPTS)
+                if max_attempts < 1:
+                    max_attempts = 1
+
+        started = time.time()
+        request_id = "s_" + secrets.token_hex(5)
+        tried: list[str] = []
+        attempts: list[dict] = []
+        reasons = {"disabled": 0, "cooldown": 0, "quota": 0}
+        success_acc = None
+        success_mid = ""
+
+        while True:
+            with self._lock:
+                self._roll_day()
+                if mode == "fixed":
+                    cand = None if tried else fixed_account
+                else:
+                    cands, reasons = self._eligible(exclude=set(tried))
+                    cand = self._pick(cands) if cands else None
+            if cand is None:
+                break
+            tried.append(cand["id"])
+            t0 = time.time()
+            ok, mid, err = self._smtp_send(cand, p)
+            ms = int((time.time() - t0) * 1000)
+            attempts.append({"account_id": cand["id"], "account_name": cand.get("name", ""),
+                             "account_email": cand.get("email", ""), "ok": ok, "error": err, "ms": ms})
+            with self._lock:
+                st = self._astat(cand["id"])
+                st["requests"] = int(st.get("requests", 0)) + 1
+                st["last_used_at"] = now_ts()
+                if ok:
+                    st["ok"] = int(st.get("ok", 0)) + 1
+                    st["today_ok"] = int(st.get("today_ok", 0)) + 1
+                    st["last_ok_at"] = now_ts()
+                    st["last_error"] = ""
+                    st["consecutive_fail"] = 0
+                    st["cooldown_until"] = 0
+                else:
+                    st["failed"] = int(st.get("failed", 0)) + 1
+                    st["today_fail"] = int(st.get("today_fail", 0)) + 1
+                    st["last_error"] = err
+                    st["last_error_at"] = now_ts()
+                    st["consecutive_fail"] = int(st.get("consecutive_fail", 0)) + 1
+                    cooldown_min = self.settings.int("COOLDOWN_MINUTES", DEFAULT_COOLDOWN_MINUTES)
+                    if cooldown_min > 0:
+                        st["cooldown_until"] = now_ts() + cooldown_min * 60
+                self._save_stats()
+            if ok:
+                success_acc, success_mid = cand, mid
+                break
+            if mode == "fixed" or len(tried) >= max_attempts:
+                break
+
+        duration_ms = int((time.time() - started) * 1000)
+        last_attempt = attempts[-1] if attempts else None
+        success = success_acc is not None
+
+        # 汇总统计（每次请求记一次）
+        with self._lock:
+            totals = self._stats["totals"]
+            totals["requests"] = int(totals.get("requests", 0)) + 1
+            totals["ok" if success else "failed"] = int(totals.get("ok" if success else "failed", 0)) + 1
+            if success:
+                self._stats["today_ok"] = int(self._stats.get("today_ok", 0)) + 1
+            else:
+                self._stats["today_failed"] = int(self._stats.get("today_failed", 0)) + 1
+            if api_key:
+                ks = self._kstat(api_key["id"])
+                ks["requests"] = int(ks.get("requests", 0)) + 1
+                ks["ok" if success else "failed"] = int(ks.get("ok" if success else "failed", 0)) + 1
+                ks["last_used_at"] = now_ts()
+            self._save_stats()
+
+        last_account = success_acc if success_acc is not None else None
+        if last_account is None and attempts:
+            last_account = {"id": attempts[-1]["account_id"], "name": attempts[-1]["account_name"], "email": attempts[-1]["account_email"]}
+        last_account = last_account or {"id": "", "name": "", "email": ""}
+        record = {
+            "id": request_id,
+            "ts": now_ts(),
+            "time": fmt_time(now_ts()),
+            "ok": success,
+            "status": "ok" if success else "failed",
+            "mode": mode,
+            "source": source,
+            "account_id": last_account.get("id", ""),
+            "account_name": last_account.get("name", ""),
+            "account_email": last_account.get("email", ""),
+            "from": last_account.get("email", ""),
+            "to": p["to"],
+            "cc": p["cc"],
+            "bcc": p["bcc"],
+            "subject": p["subject"],
+            "message_id": success_mid,
+            "error": "" if success else ((last_attempt or {}).get("error") or self._empty_pool_message(reasons)["message"]),
+            "attempts": attempts,
+            "duration_ms": duration_ms,
+            "api_key": {"id": api_key["id"], "name": api_key.get("name", "")} if api_key else None,
+        }
+        self._append_history(record)
+
+        if success:
+            acc = success_acc
+            limit = int(acc.get("daily_limit") or 0)
+            today_ok = int(self._astat(acc["id"]).get("today_ok", 0))
+            self.log(f"发送成功 {request_id} 账号={acc.get('name')} <{acc.get('email')}> 收件人={','.join(p['to'])} 尝试={len(attempts)} 耗时={duration_ms}ms")
+            return {
+                "ok": True,
+                "id": request_id,
+                "mode": mode,
+                "account": {"id": acc["id"], "name": acc.get("name", ""), "email": acc.get("email", "")},
+                "message_id": success_mid,
+                "attempts": attempts,
+                "quota": {
+                    "daily_limit": limit,
+                    "today_ok": today_ok,
+                    "remaining": max(0, limit - today_ok) if limit > 0 else None,
+                },
+            }
+
+        if attempts:
+            err = last_attempt["error"] if last_attempt else "发送失败"
+            self.log(f"发送失败 {request_id} 尝试={len(attempts)} 最后错误={err}", "WARN")
+            raise GatewayError(502, "send_failed", f"发送失败：{err}", {"id": request_id, "attempts": attempts})
+
+        info = self._empty_pool_message(reasons)
+        self.log(f"发送被拒 {request_id}：{info['message']}", "WARN")
+        raise GatewayError(info["status"], info["code"], info["message"], {"id": request_id})
+
+    def _empty_pool_message(self, reasons: dict) -> dict:
+        enabled = [a for a in self._accounts if a.get("enabled", True)]
+        if not self._accounts or not enabled:
+            return {"status": 503, "code": "no_account", "message": "还没有配置可用的发件账号，请先在管理界面添加邮箱授权码"}
+        if reasons.get("quota", 0) > 0 and reasons.get("cooldown", 0) == 0:
+            return {"status": 429, "code": "quota_exhausted", "message": "所有账号今日额度已用完，明天 00:00 自动重置"}
+        now = now_ts()
+        earliest = 0
+        for acc in enabled:
+            until = int(self._astat(acc["id"]).get("cooldown_until", 0) or 0)
+            if until > now and (earliest == 0 or until < earliest):
+                earliest = until
+        wait = max(1, earliest - now) if earliest else 0
+        extra = f"，约 {wait} 秒后可重试" if wait else ""
+        return {"status": 503, "code": "all_cooldown", "message": f"所有账号都在失败冷却中{extra}"}
+
+    # ------------------------- 历史记录 -------------------------
+    def _append_history(self, record: dict) -> None:
+        line = json.dumps(record, ensure_ascii=False)
+        try:
+            with open(self.history_path, "a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+            if os.path.getsize(self.history_path) > HISTORY_ROTATE_BYTES:
+                self._rotate_history()
+        except OSError as exc:
+            self.log(f"写入发送历史失败：{exc}", "WARN")
+
+    def _rotate_history(self) -> None:
+        try:
+            with open(self.history_path, "r", encoding="utf-8", errors="replace") as fh:
+                lines = fh.readlines()
+            keep = lines[-MAX_HISTORY_LINES:]
+            atomic_write_text(self.history_path, "".join(keep), 0o600)
+        except OSError:
+            pass
+
+    def list_history(self, limit: int = 100, account: str = "", status: str = "") -> list[dict]:
+        limit = max(1, min(1000, int(limit or 100)))
+        try:
+            with open(self.history_path, "r", encoding="utf-8", errors="replace") as fh:
+                lines = fh.readlines()[-MAX_HISTORY_LINES:]
+        except OSError:
+            return []
+        out: list[dict] = []
+        account = (account or "").strip().lower()
+        status = (status or "").strip().lower()
+        for raw in reversed(lines):
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                rec = json.loads(raw)
+            except ValueError:
+                continue
+            if status and str(rec.get("status", "")).lower() != status:
+                continue
+            if account:
+                ids = [(rec.get("account_id") or "").lower(), (rec.get("account_email") or "").lower(), (rec.get("account_name") or "").lower()]
+                tried_ids = [str((a or {}).get("account_id", "")).lower() for a in rec.get("attempts") or []]
+                tried_emails = [str((a or {}).get("account_email", "")).lower() for a in rec.get("attempts") or []]
+                if account not in ids and account not in tried_ids and account not in tried_emails:
+                    continue
+            out.append(rec)
+            if len(out) >= limit:
+                break
+        return out
+
+    # ------------------------- 统计与设置视图 -------------------------
+    def stats_view(self) -> dict:
+        with self._lock:
+            self._roll_day()
+            accounts = [self.public_account(a) for a in self._accounts]
+            totals = self._stats["totals"]
+            known = [a for a in accounts if a["daily_limit"] > 0]
+            return {
+                "day": self._stats.get("day", today_str()),
+                "totals": {
+                    "requests": int(totals.get("requests", 0)),
+                    "ok": int(totals.get("ok", 0)),
+                    "failed": int(totals.get("failed", 0)),
+                    "today_ok": int(self._stats.get("today_ok", 0)),
+                    "today_failed": int(self._stats.get("today_failed", 0)),
+                },
+                "accounts": [
+                    {
+                        "id": a["id"], "name": a["name"], "email": a["email"], "status": a["status"],
+                        "enabled": a["enabled"], "daily_limit": a["daily_limit"], "stats": a["stats"],
+                    }
+                    for a in accounts
+                ],
+                "known_remaining": sum((a["stats"]["remaining"] or 0) for a in known),
+                "has_known_limits": bool(known),
+                "keys": [self.public_key(k) for k in self._keys],
+            }
+
+    def settings_view(self) -> dict:
+        return {
+            "api_enabled": self.settings.bool("API_ENABLED", True),
+            "api_bind": self.settings.get("API_BIND", DEFAULT_API_BIND) or DEFAULT_API_BIND,
+            "api_port": self.settings.int("API_PORT", DEFAULT_API_PORT) or DEFAULT_API_PORT,
+            "cooldown_minutes": self.settings.int("COOLDOWN_MINUTES", DEFAULT_COOLDOWN_MINUTES),
+            "max_attempts": self.settings.int("MAX_ATTEMPTS", DEFAULT_MAX_ATTEMPTS),
+            "public_url": self.settings.get("PUBLIC_URL", ""),
+        }
+
+    def save_settings(self, payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            raise GatewayError(400, "bad_request", "请求体应为 JSON 对象")
+        updates: dict[str, str] = {}
+        if "api_enabled" in payload:
+            updates["API_ENABLED"] = "1" if _as_bool(payload.get("api_enabled"), True) else "0"
+        if "api_bind" in payload:
+            bind = _short_text(payload.get("api_bind", ""), "监听地址", 64) or DEFAULT_API_BIND
+            if not re.match(r"^[A-Za-z0-9\.\:\-]+$", bind):
+                raise GatewayError(400, "bad_request", "监听地址格式不正确（如 0.0.0.0 或 127.0.0.1）")
+            updates["API_BIND"] = bind
+        if "api_port" in payload:
+            port = _as_int(payload.get("api_port"), "API 端口", 1024, 65535)
+            updates["API_PORT"] = str(port)
+        if "cooldown_minutes" in payload:
+            updates["COOLDOWN_MINUTES"] = str(_as_int(payload.get("cooldown_minutes"), "失败冷却时长", 0, 1440))
+        if "max_attempts" in payload:
+            updates["MAX_ATTEMPTS"] = str(_as_int(payload.get("max_attempts"), "失败重试次数", 1, 20))
+        if "public_url" in payload:
+            updates["PUBLIC_URL"] = _short_text(payload.get("public_url", ""), "对外访问地址", 200)
+        self.settings.update(updates)
+        self.log(f"更新设置：{', '.join(f'{k}={v}' for k, v in updates.items()) or '（无变化）'}")
+        return self.settings_view()
+
+    def overview(self) -> dict:
+        with self._lock:
+            self._roll_day()
+            accounts = [self.public_account(a) for a in self._accounts]
+            keys = [self.public_key(k) for k in self._keys]
+            totals = self._stats["totals"]
+            enabled = [a for a in accounts if a["enabled"]]
+            ready = [a for a in enabled if a["status"] == "ready"]
+            known = [a for a in accounts if a["daily_limit"] > 0]
+            api_status = dict(self.api_status)
+            if self.settings.bool("API_ENABLED", True) and not api_status.get("preview"):
+                api_status["enabled"] = True
+            return {
+                "ok": True,
+                "app": APP_NAME,
+                "version": APP_VERSION,
+                "server": {
+                    "time": fmt_time(now_ts()),
+                    "today": self._stats.get("day", today_str()),
+                    "tz": os.environ.get("TZ", ""),
+                    "hostname": socket.gethostname(),
+                },
+                "api": api_status,
+                "summary": {
+                    "accounts_total": len(accounts),
+                    "accounts_enabled": len(enabled),
+                    "accounts_ready": len(ready),
+                    "today_ok": int(self._stats.get("today_ok", 0)),
+                    "today_failed": int(self._stats.get("today_failed", 0)),
+                    "requests": int(totals.get("requests", 0)),
+                    "ok": int(totals.get("ok", 0)),
+                    "failed": int(totals.get("failed", 0)),
+                    "keys": len(keys),
+                    "known_remaining": sum((a["stats"]["remaining"] or 0) for a in known),
+                    "has_known_limits": bool(known),
+                },
+                "accounts": accounts,
+                "keys": keys,
+                "recent": self.list_history(limit=20),
+            }
+
+
+def hmac_compare(a: str, b: str) -> bool:
+    import hmac
+    return hmac.compare_digest((a or "").encode("utf-8"), (b or "").encode("utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# 入口
+# ---------------------------------------------------------------------------
+def resolve_data_dir() -> str:
+    for key in ("MAIL_GATEWAY_DATA_DIR", "TRIM_PKGVAR"):
+        val = (os.environ.get(key) or "").strip()
+        if val:
+            return val
+    return os.path.join(os.path.expanduser("~"), ".mail-gateway")
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog=APP_NAME, description="邮件网关：多邮箱授权码池 + 发信 API")
+    parser.add_argument("--daemon", action="store_true", help="以守护进程方式运行：只监听飞牛统一网关 unix socket（+可选发信 API 端口）")
+    parser.add_argument("--web", action="store_true", help="本地调试：额外监听 TCP 管理界面（默认 127.0.0.1:18080）")
+    parser.add_argument("--web-host", default="127.0.0.1", help="--web 时的监听地址")
+    parser.add_argument("--web-port", type=int, default=18080, help="--web 时的监听端口（0 表示随机）")
+    parser.add_argument("--data-dir", default="", help="数据目录（默认 MAIL_GATEWAY_DATA_DIR / TRIM_PKGVAR）")
+    parser.add_argument("--version", action="store_true", help="打印版本号")
+    args = parser.parse_args(argv)
+
+    if args.version:
+        print(f"{APP_NAME} {APP_VERSION}")
+        return 0
+
+    data_dir = args.data_dir or resolve_data_dir()
+    os.makedirs(os.path.join(data_dir, "logs"), exist_ok=True)
+    log = Logger(os.path.join(data_dir, "logs", "mail-gateway.log"), echo=False)
+    log(f"启动 {APP_NAME} v{APP_VERSION}，数据目录 {data_dir}，python {sys.version.split()[0]}，arch {os.uname().machine if hasattr(os, 'uname') else sys.platform}")
+
+    try:
+        gw = Gateway(data_dir, log)
+    except Exception as exc:  # noqa: BLE001
+        log(f"加载数据失败：{exc}\n{traceback.format_exc()}", "ERROR")
+        return 1
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    # 以 `python mail_gateway.py` 启动时本模块名是 __main__；注册成 mail_gateway 别名，
+    # 保证 mail_gateway_web 里 `from mail_gateway import GatewayError` 拿到的是同一个类，
+    # 否则业务异常（如 502 发送失败）不会被 web 层的 except GatewayError 捕获而变成 500。
+    sys.modules.setdefault("mail_gateway", sys.modules[__name__])
+    try:
+        import mail_gateway_web as web
+    except Exception as exc:  # noqa: BLE001
+        log(f"加载 Web 模块失败：{exc}\n{traceback.format_exc()}", "ERROR")
+        return 1
+
+    servers = None
+    try:
+        if args.web:
+            servers = web.start_servers(gw, log, host=args.web_host, port=args.web_port, bind_sockets=False,
+                                        api_tcp=False, tcp=True)
+        else:
+            servers = web.start_servers(gw, log, bind_sockets=True, api_tcp=True, tcp=False)
+    except Exception as exc:  # noqa: BLE001
+        log(f"启动服务失败：{exc}\n{traceback.format_exc()}", "ERROR")
+        return 1
+
+    stop_event = threading.Event()
+
+    def _on_signal(signum, _frame):
+        log(f"收到信号 {signum}，准备退出")
+        stop_event.set()
+
+    try:
+        signal.signal(signal.SIGTERM, _on_signal)
+        signal.signal(signal.SIGINT, _on_signal)
+    except (ValueError, OSError):
+        pass
+
+    try:
+        while not stop_event.wait(1.0):
+            pass
+    finally:
+        try:
+            servers.shutdown_all()
+        except Exception:  # noqa: BLE001
+            pass
+        log("已退出")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

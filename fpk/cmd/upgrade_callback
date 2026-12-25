@@ -1,0 +1,26 @@
+#!/bin/bash
+# 升级后：补目录、补权限、刷新命令行软链、记录版本（保留已有 mail-gateway.env / accounts.json / stats.json / history.jsonl）。
+set -u
+APP_DIR="${TRIM_APPDEST:-/var/apps/mail-gateway/target}"
+DATA_DIR="${TRIM_PKGVAR:-/var/apps/mail-gateway/var}"
+mkdir -p "${DATA_DIR}/logs" 2>/dev/null
+chmod 755 "${APP_DIR}/mail_gateway.py" 2>/dev/null || true
+chmod -R a+rX "${APP_DIR}/ui" 2>/dev/null || true
+[ -f "${DATA_DIR}/mail-gateway.env" ] && chmod 600 "${DATA_DIR}/mail-gateway.env" 2>/dev/null || true
+# 刷新命令行软链（部分旧版本可能没有）
+if [ -d /usr/local/bin ]; then
+  cat > /usr/local/bin/mail-gateway <<EOF
+#!/bin/sh
+# 邮件网关命令行入口（由 fpk 安装/升级脚本自动生成）
+APP_DIR="${APP_DIR}"
+CMD_MAIN="\${APP_DIR%/target}/cmd/main"
+case "\${1:-}" in
+  start|stop|status) exec "\${CMD_MAIN}" "\$1" ;;
+  restart) "\${CMD_MAIN}" stop && "\${CMD_MAIN}" start ;;
+  *) exec python3 "\${APP_DIR}/mail_gateway.py" "\$@" ;;
+esac
+EOF
+  chmod 755 /usr/local/bin/mail-gateway 2>/dev/null || true
+fi
+echo "[$(date '+%F %T')] upgraded from ${TRIM_OLD_APPVER:-?} to ${TRIM_APPVER:-?}" >> "${DATA_DIR}/logs/lifecycle.log" 2>/dev/null
+exit 0

@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>邮件网关</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<a class="visually-hidden skip-link" href="#view">跳到主要内容</a>
+<div class="app" id="app-root">
+  <div class="split">
+    <aside class="sidebar glass" aria-label="主导航">
+      <div class="brand">
+        <span class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M3.6 7.6 12 13l8.4-5.4"/></svg>
+        </span>
+        <span class="brand-text">
+          <span class="brand-title">邮件网关</span>
+          <span class="brand-sub" id="brand-version">多邮箱授权码中转</span>
+        </span>
+      </div>
+      <nav class="nav" aria-label="页面" id="nav-sidebar"></nav>
+      <div class="sidebar-foot" id="sidebar-foot"></div>
+    </aside>
+
+    <main class="screen">
+      <header class="toolbar glass">
+        <span class="toolbar-spacer"></span>
+        <div class="toolbar-actions" id="toolbar-actions"></div>
+      </header>
+      <div class="title-row">
+        <h1 class="t-large-title" id="page-title">概览</h1>
+        <span class="t-footnote t-secondary" id="page-sub"></span>
+      </div>
+      <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+      <div id="view"></div>
+    </main>
+  </div>
+
+  <nav class="tabbar glass" aria-label="标签栏" id="nav-tabbar"></nav>
+  <div id="sheet-root"></div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

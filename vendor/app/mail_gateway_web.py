@@ -1,0 +1,560 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""邮件网关 Web / API 服务层。
+
+- 管理界面 + 管理接口（/api/...）：只通过飞牛统一网关的 Unix Socket 提供（不占 TCP 端口，登录态由飞牛统一校验）。
+- 发信 API（/api/v1/...）：既可以走飞牛统一网关，也可以在「独立 API 端口」（默认 18765）上提供，
+  独立端口必须携带 API Key（请求头 X-API-Key 或 Authorization: Bearer）。
+- 仅本地预览（--web）时才额外监听 127.0.0.1 的 TCP 管理端口，用于开发调试。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import socket
+import threading
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import ThreadingMixIn
+from urllib.parse import parse_qs, urlparse
+
+try:  # Windows 本地开发没有 UnixStreamServer（仅影响本地预览，fnOS 上可用）
+    from socketserver import UnixStreamServer
+except ImportError:  # pragma: no cover
+    UnixStreamServer = None  # type: ignore
+
+from mail_gateway import (
+    APP_NAME,
+    APP_VERSION,
+    DEFAULT_API_BIND,
+    DEFAULT_API_PORT,
+    GatewayError,
+    Logger,
+    fmt_time,
+)
+
+PREFIXES = ("/app/mail-gateway",)
+MAX_BODY_BYTES = 16 * 1024 * 1024
+STATIC_TYPES = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/app.css": ("app.css", "text/css; charset=utf-8"),
+    "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+    "/favicon.svg": ("favicon.svg", "image/svg+xml"),
+}
+CSP = (
+    "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; "
+    "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+)
+
+
+def web_dir() -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui")
+
+
+class _TCPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        pass
+
+
+if UnixStreamServer is not None:
+    class _UnixServer(ThreadingMixIn, UnixStreamServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+        def handle_error(self, request, client_address):
+            pass
+else:  # pragma: no cover
+    _UnixServer = None  # type: ignore
+
+
+def _extract_api_key(handler) -> str:
+    key = handler.headers.get("X-API-Key") or handler.headers.get("X-Api-Key") or ""
+    if not key:
+        auth = handler.headers.get("Authorization") or ""
+        if auth.lower().startswith("bearer "):
+            key = auth[7:]
+    return key.strip()
+
+
+def _test_mail_defaults(subject: str = "", text: str = "") -> tuple[str, str]:
+    now = fmt_time(int(__import__("time").time()))
+    if not subject:
+        subject = "邮件网关测试邮件"
+    if not text:
+        text = (
+            "这是一封来自飞牛「邮件网关」的测试邮件。\n\n"
+            f"发送时间：{now}\n"
+            "如果你收到这封邮件，说明该邮箱授权码和 SMTP 配置可以正常发信。\n"
+        )
+    return subject, text
+
+
+def make_handler(gw, log, admin: bool):
+    """admin=True：飞牛统一网关（或本地预览）使用，可访问管理接口，/api/v1 免 Key。
+    admin=False：独立发信 API 端口使用，只开放 /api/health 与 /api/v1/*，且必须带 API Key。
+    """
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        server_version = f"MailGateway/{APP_VERSION}"
+
+        def address_string(self):
+            try:
+                addr = self.client_address[0] if self.client_address else ""
+                return addr or "unix"
+            except Exception:  # noqa: BLE001
+                return "unix"
+
+        def log_message(self, fmt, *args):  # 静默访问日志，需要时看应用日志
+            pass
+
+        # ---- 响应工具 ----
+        def _send(self, code, body, ctype="application/json; charset=utf-8", extra=None, head_only=False):
+            if isinstance(body, str):
+                data = body.encode("utf-8")
+            elif isinstance(body, (dict, list)):
+                data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            else:
+                data = body
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            if not head_only:
+                try:
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        def _json(self, code, payload):
+            self._send(code, payload, "application/json; charset=utf-8")
+
+        def _read_body(self):
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
+            if length <= 0:
+                return {}
+            if length > MAX_BODY_BYTES:
+                raise GatewayError(413, "payload_too_large", "请求体过大（上限 16 MB，附件总大小上限 10 MB）")
+            raw = self.rfile.read(length).decode("utf-8", "replace")
+            if not raw.strip():
+                return {}
+            ctype = (self.headers.get("Content-Type") or "").lower()
+            if "application/x-www-form-urlencoded" in ctype:
+                parsed = parse_qs(raw, keep_blank_values=True)
+                return {k: (v[0] if len(v) == 1 else v) for k, v in parsed.items()}
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                raise GatewayError(400, "bad_request", "请求体不是有效的 JSON")
+            if not isinstance(data, dict):
+                raise GatewayError(400, "bad_request", "请求体应为 JSON 对象")
+            return data
+
+        def _require_key(self):
+            plain = _extract_api_key(self)
+            rec = gw.verify_key(plain)
+            if rec is None:
+                if not plain:
+                    raise GatewayError(401, "unauthorized", "缺少 API Key：请在请求头带上 X-API-Key（或在管理界面「API 接入」里创建）")
+                raise GatewayError(401, "unauthorized", "API Key 无效或已删除")
+            return rec
+
+        def _serve_static(self, filename, ctype, head_only=False):
+            full = os.path.join(web_dir(), filename)
+            try:
+                with open(full, "rb") as fh:
+                    data = fh.read()
+            except OSError:
+                return self._json(500, {"ok": False, "code": "static_missing", "error": "静态资源缺失，请重新安装应用"})
+            extra = {"Content-Security-Policy": CSP} if filename.endswith(".html") else None
+            return self._send(200, data, ctype, extra=extra, head_only=head_only)
+
+        # ---- 路由 ----
+        def _route(self, method, head_only=False):
+            parsed = urlparse(self.path)
+            path = parsed.path
+            for prefix in PREFIXES:
+                if path == prefix:
+                    path = "/"
+                    break
+                if path.startswith(prefix + "/"):
+                    path = path[len(prefix):]
+                    break
+            qs = parse_qs(parsed.query)
+            try:
+                if method == "GET":
+                    return self._route_get(path, qs, head_only)
+                if method in ("POST", "PUT"):
+                    return self._route_post(path, method)
+                if method == "DELETE":
+                    return self._route_delete(path)
+                return self._json(405, {"ok": False, "code": "method_not_allowed", "error": "method not allowed"})
+            except GatewayError as exc:
+                return self._json(exc.status, exc.to_dict())
+            except ValueError as exc:
+                return self._json(400, {"ok": False, "code": "bad_request", "error": str(exc)})
+            except Exception as exc:  # noqa: BLE001
+                log(f"接口异常 {method} {path}: {exc}\n{traceback.format_exc()}", "ERROR")
+                return self._json(500, {"ok": False, "code": "internal_error", "error": "服务器内部错误，请查看应用日志"})
+
+        def _route_get(self, path, qs, head_only):
+            if path in STATIC_TYPES:
+                return self._serve_static(*STATIC_TYPES[path], head_only=head_only)
+            if path == "/api/health":
+                return self._json(200, {"ok": True, "app": APP_NAME, "version": APP_VERSION})
+            if path == "/api/v1/accounts":
+                if not admin:
+                    self._require_key()
+                return self._json(200, {"ok": True, "day": gw.stats_view()["day"], "accounts": gw.list_accounts()})
+            if path == "/api/v1/stats":
+                if not admin:
+                    self._require_key()
+                return self._json(200, self._stats_payload())
+
+            if not admin:
+                return self._json(404, {"ok": False, "code": "not_found", "error": "not found"})
+
+            if path == "/api/overview":
+                return self._json(200, gw.overview())
+            if path == "/api/accounts":
+                return self._json(200, {"ok": True, "accounts": gw.list_accounts()})
+            if path == "/api/keys":
+                return self._json(200, {"ok": True, "keys": gw.list_keys()})
+            if path == "/api/logs":
+                limit = 100
+                try:
+                    limit = int((qs.get("limit") or ["100"])[0] or 100)
+                except ValueError:
+                    limit = 100
+                account = (qs.get("account") or [""])[0]
+                status = (qs.get("status") or [""])[0]
+                return self._json(200, {"ok": True, "logs": gw.list_history(limit=limit, account=account, status=status)})
+            if path == "/api/settings":
+                return self._json(200, {"ok": True, "settings": gw.settings_view(), "api": gw.api_status})
+            return self._json(404, {"ok": False, "code": "not_found", "error": "not found"})
+
+        def _stats_payload(self):
+            data = gw.stats_view()
+            data["ok"] = True
+            return data
+
+        def _route_post(self, path, method):
+            body = self._read_body()
+
+            # ---- 发信 API（两种入口都可用） ----
+            if path == "/api/v1/send":
+                api_key = None
+                if not admin:
+                    api_key = self._require_key()
+                else:
+                    # 经飞牛统一网关调用时免 Key（登录态由飞牛校验）；如果带了 Key 也按其统计
+                    api_key = gw.verify_key(_extract_api_key(self))
+                result = gw.send(body, api_key=api_key, source="api")
+                result["ok"] = True
+                return self._json(200, result)
+
+            if not admin:
+                return self._json(404, {"ok": False, "code": "not_found", "error": "not found"})
+
+            # ---- 管理接口 ----
+            if path == "/api/accounts" and method == "POST":
+                item = gw.add_account(body)
+                return self._json(200, {"ok": True, "item": item})
+
+            m = re.match(r"^/api/accounts/([A-Za-z0-9_\-]+)$", path)
+            if m and method in ("POST", "PUT"):
+                item = gw.update_account(m.group(1), body)
+                return self._json(200, {"ok": True, "item": item})
+
+            m = re.match(r"^/api/accounts/([A-Za-z0-9_\-]+)/test$", path)
+            if m:
+                return self._json(200, self._account_test(m.group(1), body))
+
+            if path == "/api/keys" and method == "POST":
+                item = gw.create_key(body)
+                return self._json(200, {"ok": True, "item": item})
+
+            m = re.match(r"^/api/keys/([A-Za-z0-9_\-]+)/toggle$", path)
+            if m:
+                res = gw.toggle_key(m.group(1), body.get("enabled"))
+                return self._json(200, res)
+
+            if path == "/api/settings" and method == "POST":
+                saved = gw.save_settings(body)
+                res = {"ok": True, "settings": saved, "api": gw.api_status}
+                if saved.get("api_enabled"):
+                    res["api"] = gw.api_status
+                return self._json(200, res)
+
+            if path == "/api/actions/send":
+                result = gw.send(body, api_key=None, source="ui")
+                result["ok"] = True
+                return self._json(200, result)
+
+            return self._json(404, {"ok": False, "code": "not_found", "error": "not found"})
+
+        def _account_test(self, account_id, body):
+            acc = None
+            for item in gw.list_accounts():
+                if item["id"] == account_id:
+                    acc = item
+                    break
+            if acc is None:
+                raise GatewayError(404, "account_not_found", "账号不存在")
+            to = (body or {}).get("to") or ""
+            if not str(to).strip():
+                raise GatewayError(400, "bad_request", "请填写测试收件邮箱")
+            subject, text = _test_mail_defaults(str((body or {}).get("subject") or ""), str((body or {}).get("text") or ""))
+            params = {
+                "to": to,
+                "subject": subject,
+                "text": text,
+                "account": account_id,
+            }
+            result = gw.send(params, api_key=None, source="test")
+            result["ok"] = True
+            return result
+
+        def _route_delete(self, path):
+            if not admin:
+                return self._json(404, {"ok": False, "code": "not_found", "error": "not found"})
+            m = re.match(r"^/api/accounts/([A-Za-z0-9_\-]+)$", path)
+            if m:
+                return self._json(200, gw.delete_account(m.group(1)))
+            m = re.match(r"^/api/keys/([A-Za-z0-9_\-]+)$", path)
+            if m:
+                return self._json(200, gw.delete_key(m.group(1)))
+            return self._json(404, {"ok": False, "code": "not_found", "error": "not found"})
+
+        def do_GET(self):
+            self._route("GET")
+
+        def do_HEAD(self):
+            self._route("GET", head_only=True)
+
+        def do_POST(self):
+            self._route("POST")
+
+        def do_PUT(self):
+            self._route("POST")
+
+        def do_DELETE(self):
+            self._route("DELETE")
+
+    return Handler
+
+
+def socket_paths(gw) -> list[str]:
+    """fnOS 桌面网关会查找应用目录（TRIM_APPDEST）与数据目录（TRIM_PKGVAR）下的 app.sock。"""
+    paths: list[str] = []
+    for env_key in ("TRIM_APPDEST", "TRIM_PKGVAR"):
+        base = (os.environ.get(env_key) or "").strip()
+        if base:
+            p = os.path.join(base, "app.sock")
+            if p not in paths:
+                paths.append(p)
+    return paths
+
+
+class ApiListener:
+    """独立 TCP 发信 API 监听器：按设置动态启停/改端口。"""
+
+    def __init__(self, gw, log):
+        self.gw = gw
+        self.log = log
+        self.srv = None
+        self.thread = None
+        self.lock = threading.Lock()
+
+    def apply(self):
+        with self.lock:
+            self._stop_locked()
+            enabled = self.gw.settings.bool("API_ENABLED", True)
+            bind = (self.gw.settings.get("API_BIND", DEFAULT_API_BIND) or DEFAULT_API_BIND).strip()
+            try:
+                port = int(self.gw.settings.get("API_PORT", str(DEFAULT_API_PORT)) or DEFAULT_API_PORT)
+            except ValueError:
+                port = DEFAULT_API_PORT
+            if not enabled:
+                self.gw.api_status = {"running": False, "enabled": False, "bind": bind, "port": port, "error": ""}
+                self.log("独立发信 API 端口已关闭（管理界面仍可通过飞牛统一网关使用）")
+                return
+            handler = make_handler(self.gw, self.log, admin=False)
+            try:
+                srv = _TCPServer((bind, port), handler)
+            except OSError as exc:
+                error = f"无法监听 {bind}:{port}：{exc}"
+                self.gw.api_status = {"running": False, "enabled": True, "bind": bind, "port": port, "error": error}
+                self.log(f"发信 API 启动失败：{error}", "WARN")
+                return
+            thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.3},
+                                      name="mail-gateway-api", daemon=True)
+            thread.start()
+            self.srv = srv
+            self.thread = thread
+            self.gw.api_status = {"running": True, "enabled": True, "bind": bind, "port": port, "error": ""}
+            self.log(f"发信 API 已监听 http://{bind}:{port}/api/v1/send（需要 API Key）")
+
+    def _stop_locked(self):
+        if self.srv is not None:
+            try:
+                self.srv.shutdown()
+                self.srv.server_close()
+            except Exception:  # noqa: BLE001
+                pass
+            self.srv = None
+            self.thread = None
+
+    def stop(self):
+        with self.lock:
+            self._stop_locked()
+
+
+class WebServers:
+    def __init__(self):
+        self.tcp = []
+        self.unix = []  # [(server, path)]
+        self.api_listener = None
+        self._closed = False
+
+    def shutdown_all(self):
+        if self._closed:
+            return
+        self._closed = True
+        for srv in self.tcp:
+            try:
+                srv.shutdown()
+                srv.server_close()
+            except Exception:  # noqa: BLE001
+                pass
+        for srv, path in self.unix:
+            try:
+                srv.shutdown()
+                srv.server_close()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                if os.path.exists(path):
+                    os.unlink(path)
+            except OSError:
+                pass
+        if self.api_listener is not None:
+            try:
+                self.api_listener.stop()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def start_servers(gw, log, host=None, port=None, bind_sockets=True, api_tcp=True, tcp=False):
+    """启动服务：
+    - bind_sockets=True：监听 TRIM_APPDEST / TRIM_PKGVAR 下的 app.sock（飞牛统一网关）。
+    - api_tcp=True：按设置启动独立发信 API 端口（默认 18765，需要 API Key）。
+    - tcp=True（仅 --web 本地调试）：在 host:port 上监听管理界面 + 接口（默认 127.0.0.1:18080）。
+    """
+    res = WebServers()
+
+    if tcp:
+        bind_host = (host or "127.0.0.1").strip()
+        bind_port = port if port is not None else 18080
+        srv = _TCPServer((bind_host, int(bind_port)), make_handler(gw, log, admin=True))
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.3}, name="mail-gateway-web", daemon=True).start()
+        res.tcp.append(srv)
+        actual_port = srv.server_address[1]
+        log(f"本地预览管理界面：http://{bind_host}:{actual_port}/（仅本机调试用）")
+
+    if api_tcp:
+        listener = ApiListener(gw, log)
+        res.api_listener = listener
+        listener.apply()
+        gw._api_listener = listener  # 设置保存后由 web 层调用 apply() 热生效
+    else:
+        # 本地预览（--web）不启动独立 API 端口：明确标记，避免界面误报「启动失败」
+        gw.api_status = {
+            "running": False,
+            "enabled": False,
+            "bind": (gw.settings.get("API_BIND", DEFAULT_API_BIND) or DEFAULT_API_BIND).strip(),
+            "port": int(gw.settings.int("API_PORT", DEFAULT_API_PORT) or DEFAULT_API_PORT),
+            "error": "",
+            "preview": True,
+        }
+
+    if bind_sockets:
+        if _UnixServer is None:
+            log("当前平台不支持 unix socket，跳过飞牛统一网关监听", "WARN")
+        else:
+            handler = make_handler(gw, log, admin=True)
+            for sp in socket_paths(gw):
+                try:
+                    os.makedirs(os.path.dirname(sp), exist_ok=True)
+                    if os.path.exists(sp):
+                        os.unlink(sp)
+                    srv = _UnixServer(sp, handler)
+                    try:
+                        os.chmod(sp, 0o666)
+                    except OSError:
+                        pass
+                    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.3},
+                                     name="mail-gateway-web-unix", daemon=True).start()
+                    res.unix.append((srv, sp))
+                    log(f"管理界面已监听飞牛统一网关 unix socket {sp}（/app/mail-gateway）")
+                except Exception as exc:  # noqa: BLE001
+                    log(f"无法监听 unix socket {sp}: {exc}", "WARN")
+
+    if not res.tcp and not res.unix and (res.api_listener is None or gw.api_status.get("running") is False):
+        raise RuntimeError("没有任何可用的监听地址（飞牛统一网关 unix socket 创建失败）")
+
+    # 保存设置后，如果是 API 端口/开关变化，热重启独立 API 监听器
+    original_save = gw.save_settings
+
+    def _save_and_reload(payload):
+        before = (gw.settings.bool("API_ENABLED", True), gw.settings.get("API_BIND", ""), gw.settings.get("API_PORT", ""))
+        saved = original_save(payload)
+        after = (saved.get("api_enabled"), saved.get("api_bind"), str(saved.get("api_port")))
+        if before != after and res.api_listener is not None:
+            res.api_listener.apply()
+        return saved
+
+    gw.save_settings = _save_and_reload  # type: ignore[assignment]
+
+    return res
+
+
+def main(argv=None):  # pragma: no cover - 调试入口
+    import argparse
+    import mail_gateway
+
+    parser = argparse.ArgumentParser(prog="mail-gateway-web")
+    parser.add_argument("--data-dir", default="")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=18080)
+    args = parser.parse_args(argv)
+    data_dir = args.data_dir or mail_gateway.resolve_data_dir()
+    os.makedirs(os.path.join(data_dir, "logs"), exist_ok=True)
+    log = Logger(os.path.join(data_dir, "logs", "mail-gateway.log"), echo=True)
+    gw = mail_gateway.Gateway(data_dir, log)
+    servers = start_servers(gw, log, host=args.host, port=args.port, bind_sockets=False, api_tcp=False, tcp=True)
+    print(f"Mail Gateway dev server on http://{args.host}:{args.port}/  (Ctrl+C 退出)")
+    try:
+        threading.Event().wait()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        servers.shutdown_all()
+
+
+if __name__ == "__main__":  # pragma: no cover
+    main()

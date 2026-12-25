@@ -1,0 +1,27 @@
+[
+  {
+    "stepTitle": "安装说明",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "本应用是<b>邮件发送中转网关</b>：把多个公共邮箱（163、QQ、139 等）的 SMTP 授权码集中成一个发信池，对外提供一条发信 API。任何脚本或服务（青龙、Webhook Hub、监控告警等）只需要调用它，你不用再关心每个邮箱的授权码和额度，也不用给每个脚本单独配 SMTP。"
+      },
+      {
+        "type": "tips",
+        "helpText": "准备材料：各邮箱的 <b>SMTP 授权码</b>（不是登录密码）。以 163 邮箱为例：登录网页版 → 设置 → POP3/SMTP/IMAP → 开启 SMTP 服务并按提示生成「授权码」（有效期约 180 天，过期后在本应用里编辑账号换新即可，统计不丢）。QQ 邮箱、139 邮箱同理。不知道每天能发多少封可以在「每日额度」里先留 0（按账号交替轮询）。"
+      },
+      {
+        "type": "tips",
+        "helpText": "使用方式：装好后在飞牛桌面点击 <b>邮件网关</b> 图标，在「账号」页添加邮箱并点「测试发送」；在「接入」页新建调用密钥，按页面上的 curl 示例调用 <b>POST /api/v1/send</b>。不传 from 时自动均衡（填了每日额度的账号按今日剩余额度加权，额度多的多发；都没填额度则严格交替轮询）；传 from（邮箱地址 / 账号 ID / 账号名称）则只用该账号发送；自动模式下发送失败会自动换下一个账号并把失败账号冷却几分钟。"
+      },
+      {
+        "type": "tips",
+        "helpText": "端口说明：管理界面与发信 API 都接入飞牛统一网关（只走 Unix Socket，管理界面不占用 TCP 端口，登录态由飞牛校验，不需要访问令牌或密码，工具栏「独立页面」可在浏览器新标签页独立打开）。发信 API 默认<b>另外</b>监听 <b>18765</b> 端口方便青龙等脚本直接 HTTP 调用（需在请求头带 X-API-Key），端口可在「设置」里修改或直接关闭；关闭后仍可经飞牛统一网关的 /app/mail-gateway/api/v1/send 调用。"
+      },
+      {
+        "type": "tips",
+        "helpText": "数据位置：<b>/var/apps/mail-gateway/var/</b>（配置 mail-gateway.env、账号 accounts.json（含授权码密文/明文按 600 权限保存）、调用密钥 api-keys.json（仅存哈希）、统计 stats.json、发送历史 history.jsonl、日志 logs/mail-gateway.log）。安装后还会创建命令行入口 <b>mail-gateway</b>（mail-gateway status / restart / --version）。"
+      }
+    ]
+  }
+]
