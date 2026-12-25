@@ -297,8 +297,11 @@
       job = api('logs?limit=' + state.logLimit + '&status=' + encodeURIComponent(state.logStatus) + '&account=' + encodeURIComponent(state.logAccount))
         .then(function (d) { state.data.logs = d.logs || []; });
     } else if (tab === 'api') {
-      job = Promise.all([api('overview').then(function (d) { state.data.overview = d; }), api('settings').then(function (d) { state.data.settings = d; })])
-        .then(function () { state.data.apiLoaded = true; });
+      job = Promise.all([
+        api('overview').then(function (d) { state.data.overview = d; }),
+        api('settings').then(function (d) { state.data.settings = d; }),
+        api('agent-keys').then(function (d) { state.data.agentKeys = d; })
+      ]).then(function () { state.data.apiLoaded = true; });
     } else if (tab === 'settings') {
       job = api('settings').then(function (d) { state.data.settings = d; });
     } else {
@@ -869,35 +872,179 @@
     if (!ov.keys.length) {
       view.appendChild(emptyBlock('key', '还没有调用密钥', '新建一个密钥（形如 mgw_xxxx），脚本调用 /api/v1/send 时放在 X-API-Key 请求头里。',
         el('button', { class: 'btn btn--prominent', type: 'button', onclick: openKeySheet }, icon('plus'), '新建密钥')));
-      return;
-    }
-    var keyList = el('div', { class: 'list' });
-    ov.keys.forEach(function (k) {
-      var delBtn = el('button', { class: 'btn btn--danger btn--small', type: 'button', 'aria-label': '删除密钥 ' + k.name }, icon('trash'), '删除');
-      delBtn.addEventListener('click', function () {
-        api('keys/' + encodeURIComponent(k.id), { method: 'DELETE' }).then(function () {
-          toast('已删除密钥「' + k.name + '」', 'ok');
-          loadTab('api', false, true);
-        }, function (err) { toast(err.message, 'bad'); });
-      });
-      var sw = el('button', {
-        class: 'switch', type: 'button', role: 'switch', 'aria-checked': k.enabled ? 'true' : 'false', 'aria-label': (k.enabled ? '停用' : '启用') + '密钥 ' + k.name,
-        onclick: function () {
-          var next = !k.enabled;
-          api('keys/' + encodeURIComponent(k.id) + '/toggle', { method: 'POST', body: { enabled: next } }).then(function () {
-            toast(next ? '已启用密钥「' + k.name + '」' : '已停用密钥「' + k.name + '」', 'ok');
+    } else {
+      var keyList = el('div', { class: 'list' });
+      ov.keys.forEach(function (k) {
+        var delBtn = el('button', { class: 'btn btn--danger btn--small', type: 'button', 'aria-label': '删除密钥 ' + k.name }, icon('trash'), '删除');
+        delBtn.addEventListener('click', function () {
+          api('keys/' + encodeURIComponent(k.id), { method: 'DELETE' }).then(function () {
+            toast('已删除密钥「' + k.name + '」', 'ok');
             loadTab('api', false, true);
           }, function (err) { toast(err.message, 'bad'); });
-        }
+        });
+        var sw = el('button', {
+          class: 'switch', type: 'button', role: 'switch', 'aria-checked': k.enabled ? 'true' : 'false', 'aria-label': (k.enabled ? '停用' : '启用') + '密钥 ' + k.name,
+          onclick: function () {
+            var next = !k.enabled;
+            api('keys/' + encodeURIComponent(k.id) + '/toggle', { method: 'POST', body: { enabled: next } }).then(function () {
+              toast(next ? '已启用密钥「' + k.name + '」' : '已停用密钥「' + k.name + '」', 'ok');
+              loadTab('api', false, true);
+            }, function (err) { toast(err.message, 'bad'); });
+          }
+        });
+        var main = el('div', { class: 'row-main' },
+          el('div', { class: 'row-title' }, k.name, ' ', el('span', { class: 'inline-code', text: k.prefix })),
+          el('div', { class: 'row-sub', text: '请求 ' + k.requests + ' · 成功 ' + k.ok + ' · 失败 ' + k.failed + ' · 最近使用 ' + whenText(k.last_used_at) }),
+          el('div', { class: 'row-sub', text: '创建于 ' + fmtTime(k.created_at) }));
+        keyList.appendChild(el('div', { class: 'result-row' }, main,
+          el('div', { class: 'row-end', style: { flexDirection: 'row', alignItems: 'center', gap: '8px' } }, sw, delBtn)));
       });
+      view.appendChild(keyList);
+    }
+
+    // 临时高权限 Key（给 Agent 用）
+    renderAgentKeys(view, base);
+  }
+
+  // ----- 临时高权限 Key（给 Agent 用，mgk_ 开头，带有效期与权限范围） -----
+  function remainText(sec) {
+    sec = Math.max(0, Math.round(Number(sec || 0)));
+    if (sec >= 3600) {
+      var h = Math.floor(sec / 3600), m = Math.round((sec % 3600) / 60);
+      return h + ' 小时' + (m ? ' ' + m + ' 分钟' : '');
+    }
+    if (sec >= 60) return Math.floor(sec / 60) + ' 分钟';
+    return sec + ' 秒';
+  }
+
+  function scopeNameList(scopes, catalog) {
+    return (scopes || []).map(function (s) {
+      var meta = (catalog || []).filter(function (x) { return x.id === s; })[0];
+      return meta ? meta.name : s;
+    });
+  }
+
+  function renderAgentKeys(view, base) {
+    var data = state.data.agentKeys;
+    if (!data) return;
+    var items = data.items || [];
+    var catalog = data.scopes || [];
+    var activeCount = items.filter(function (k) { return k.status === 'active'; }).length;
+
+    view.appendChild(sectionHead('临时高权限 Key（' + activeCount + ' 个生效中）',
+      el('button', { class: 'btn btn--tinted btn--small', type: 'button', onclick: openAgentKeySheet }, icon('plus'), '生成临时 Key')));
+    view.appendChild(el('div', { class: 'card' },
+      el('p', { class: 't-subhead', style: { margin: '0 0 6px' }, text: '把管理权限临时交给 Agent：生成一个带有效期的 mgk_ Key，可调用 /api/agent/* 读取或修改账号、调用密钥、日志与设置。' }),
+      el('p', { class: 't-footnote t-secondary', style: { margin: '0' }, text: '完整 Key 只在生成成功时展示一次，库里只存哈希；到期或被吊销后立即失效，无需手动清理。' })));
+
+    if (!items.length) {
+      view.appendChild(emptyBlock('key', '还没有临时 Key', '点击右上角「生成临时 Key」，填写用途与有效期、勾选权限范围即可。'));
+      return;
+    }
+    var list = el('div', { class: 'list' });
+    items.forEach(function (k) {
+      var st = k.status === 'active' ? badge('ok', '生效中', 'checkCircle')
+        : (k.status === 'expired' ? badge('muted', '已过期', 'clock') : badge('bad', '已吊销', 'minus'));
+      var scopeChips = el('div', { class: 'scope-chips' }, (k.scopes || []).map(function (s) {
+        var meta = catalog.filter(function (x) { return x.id === s; })[0];
+        return el('span', { class: 'scope-chip', text: (meta ? meta.name : s) + ' · ' + s });
+      }));
+      var whenLine = k.status === 'active'
+        ? '剩余 ' + remainText(k.remaining_seconds) + ' · 过期时间 ' + fmtTime(k.expires_at)
+        : (k.status === 'expired' ? '已于 ' + fmtTime(k.expires_at) + ' 过期' : '已于 ' + fmtTime(k.revoked_at) + ' 吊销');
       var main = el('div', { class: 'row-main' },
         el('div', { class: 'row-title' }, k.name, ' ', el('span', { class: 'inline-code', text: k.prefix })),
-        el('div', { class: 'row-sub', text: '请求 ' + k.requests + ' · 成功 ' + k.ok + ' · 失败 ' + k.failed + ' · 最近使用 ' + whenText(k.last_used_at) }),
-        el('div', { class: 'row-sub', text: '创建于 ' + fmtTime(k.created_at) }));
-      keyList.appendChild(el('div', { class: 'result-row' }, main,
-        el('div', { class: 'row-end', style: { flexDirection: 'row', alignItems: 'center', gap: '8px' } }, sw, delBtn)));
+        scopeChips,
+        el('div', { class: 'row-sub', text: whenLine }),
+        el('div', { class: 'row-sub', text: '创建于 ' + fmtTime(k.created_at) + ' · 请求 ' + k.requests + '（成功 ' + k.ok + ' · 失败 ' + k.failed + '）· 最近使用 ' + whenText(k.last_used_at) }));
+      var end;
+      if (k.status === 'active') {
+        var revokeBtn = el('button', { class: 'btn btn--danger btn--small', type: 'button', 'aria-label': '吊销临时 Key ' + k.name }, icon('trash'), '吊销');
+        revokeBtn.addEventListener('click', function () {
+          armAction(revokeBtn, 'agent-key:' + k.id, '吊销', function () {
+            api('agent-keys/' + encodeURIComponent(k.id) + '/revoke', { method: 'POST' }).then(function () {
+              toast('已吊销临时 Key「' + k.name + '」', 'ok');
+              loadTab('api', true, true);
+            }, function (err) { toast(err.message, 'bad'); });
+          });
+        });
+        end = el('div', { class: 'row-end' }, st, revokeBtn);
+      } else {
+        end = el('div', { class: 'row-end' }, st);
+      }
+      list.appendChild(el('div', { class: 'result-row' }, main, end));
     });
-    view.appendChild(keyList);
+    view.appendChild(list);
+    view.appendChild(el('div', { class: 't-footnote t-secondary', style: { margin: '12px 0 4px' }, text: 'Agent 调用方式：请求头带上 X-API-Key: mgk_…（或 Authorization: Bearer mgk_…）访问 ' + base + '/api/agent/*。' }));
+    view.appendChild(codeBlock(
+      'curl "' + base + '/api/agent/me" -H "X-API-Key: mgk_你的临时Key"\n' +
+      'curl -X POST "' + base + '/api/agent/send" -H "X-API-Key: mgk_你的临时Key" -H "Content-Type: application/json" \\\n' +
+      '  -d \'{"to":"you@qq.com","subject":"告警","text":"磁盘使用率 92%"}\''
+    ));
+  }
+
+  function openAgentKeySheet() {
+    var data = state.data.agentKeys || {};
+    var catalog = data.scopes || [];
+    var defTtl = data.default_ttl_minutes || 60;
+    var minTtl = data.min_ttl_minutes || 1;
+    var maxTtl = data.max_ttl_minutes || 1440;
+    var nameIn = inputEl('ak-name', { placeholder: '如：webhook-hub 迁移 / Agent 临时维护' });
+    var ttlIn = inputEl('ak-ttl', { value: String(defTtl), inputmode: 'numeric' });
+    var boxes = catalog.map(function (s) {
+      var cb = el('input', { type: 'checkbox', id: 'ak-scope-' + s.id, value: s.id, checked: true });
+      var row = el('label', { class: 'check-row', for: 'ak-scope-' + s.id },
+        cb,
+        el('span', { class: 'check-text' },
+          el('span', { class: 'check-name' }, s.name, el('code', { text: s.id })),
+          el('span', { class: 'check-desc', text: s.description })));
+      return { cb: cb, row: row };
+    });
+    var errBox = el('div', { class: 'field-error', role: 'alert' });
+    var createBtn = el('button', { class: 'btn btn--prominent', type: 'button' }, '生成临时 Key');
+    var body = [
+      fieldGroup('用途 / 领取人', nameIn, '给谁、用来做什么，方便以后辨认（最长 80 字）'),
+      fieldGroup('有效期（分钟）', ttlIn, minTtl + ' ~ ' + maxTtl + ' 分钟，默认 ' + defTtl + ' 分钟（最长 24 小时）；到期自动失效'),
+      el('div', { class: 'field-group' },
+        el('span', { class: 'field-label', text: '权限范围' }),
+        el('div', { class: 'check-list', role: 'group', 'aria-label': '权限范围' }, boxes.map(function (b) { return b.row; })),
+        el('div', { class: 'field-hint', text: '按需勾选：只读查看、发信、管理账号或调用密钥、修改设置。默认全选。' })),
+      errBox
+    ];
+    createBtn.addEventListener('click', function () {
+      errBox.textContent = '';
+      var ttl = Number(ttlIn.value);
+      if (!isFinite(ttl) || ttl < minTtl || ttl > maxTtl || Math.floor(ttl) !== ttl) {
+        errBox.textContent = '有效期应为 ' + minTtl + ' ~ ' + maxTtl + ' 之间的整数分钟';
+        return;
+      }
+      var picked = boxes.filter(function (b) { return b.cb.checked; }).map(function (b) { return b.cb.value; });
+      if (!picked.length) { errBox.textContent = '请至少勾选一项权限范围'; return; }
+      createBtn.disabled = true;
+      api('agent-keys', { method: 'POST', body: { name: nameIn.value.trim(), ttl_minutes: ttl, scopes: picked } }).then(function (res) {
+        loadTab('api', true, true);
+        var item = res.item;
+        var base = apiBase(state.data.settings && state.data.settings.settings);
+        var reveal = el('div', { class: 'key-reveal' },
+          el('div', { class: 'key-cap', text: '请立即复制保存，关闭后将无法再次查看这个临时 Key（过期或遗失只能重新生成）' }),
+          el('code', { text: item.key }),
+          el('button', { class: 'btn btn--tinted btn--small', type: 'button', onclick: function () { copyText(item.key, this); } }, icon('copy'), '复制临时 Key'));
+        openSheet('临时 Key 已生成', [
+          el('div', { class: 'field-hint', style: { marginTop: '0' }, text: '「' + item.name + '」· 权限 ' + item.scopes.length + ' 项：' + scopeNameList(item.scopes, catalog).join('、') + ' · ' + fmtTime(item.expires_at) + ' 过期（' + remainText(item.remaining_seconds) + ' 后）' }),
+          reveal,
+          el('div', { class: 'field-hint', style: { margin: '12px 0 4px' }, text: 'Agent 调用示例（请求头二选一：X-API-Key 或 Authorization: Bearer）：' }),
+          codeBlock(
+            'curl "' + base + '/api/agent/me" -H "X-API-Key: ' + item.key + '"\n' +
+            'curl "' + base + '/api/agent/accounts" -H "Authorization: Bearer ' + item.key + '"'
+          ),
+          el('div', { class: 'field-hint', text: '可用接口：/api/agent/me 查看自身；/api/agent/send 发信；/api/agent/accounts、keys、logs、stats、settings 按勾选的权限开放。' })
+        ], [el('button', { class: 'btn btn--prominent', type: 'button', onclick: closeSheet }, '我已保存')]);
+      }, function (err) {
+        createBtn.disabled = false;
+        errBox.textContent = err.message || '生成失败';
+      });
+    });
+    openSheet('生成临时 Key', body, [el('button', { class: 'btn btn--plain', type: 'button', onclick: closeSheet }, '取消'), createBtn]);
   }
 
   function kv(key, val, required) {
