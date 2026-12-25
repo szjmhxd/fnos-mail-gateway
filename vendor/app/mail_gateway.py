@@ -35,7 +35,7 @@ import traceback
 from datetime import datetime
 
 APP_NAME = "mail-gateway"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 DEFAULT_API_PORT = 18765
 DEFAULT_API_BIND = "0.0.0.0"
 DEFAULT_COOLDOWN_MINUTES = 5
