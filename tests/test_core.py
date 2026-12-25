@@ -717,5 +717,370 @@ class RuntimeTests(unittest.TestCase):
                 proc.kill()
 
 
+class AgentKeyTests(BaseCase):
+    """给 Agent 的临时高权限 Key：生成 / 有效期 / 权限范围 / 吊销 / 统计。"""
+
+    def test_create_defaults_and_hash_only(self):
+        item = self.gw.create_agent_key({"name": "迁移脚本"})
+        plain = item["key"]
+        self.assertTrue(plain.startswith("mgk_"))
+        self.assertEqual(item["name"], "迁移脚本")
+        self.assertEqual(item["status"], "active")
+        self.assertEqual(item["scopes"], mg.AGENT_SCOPE_IDS)  # 不传 scopes 默认全选
+        self.assertEqual(item["expires_at"] - item["created_at"], 60 * 60)  # 默认 60 分钟
+        self.assertNotIn("hash", item)
+        stored = json.load(open(self.gw.agent_keys_path, encoding="utf-8"))["keys"][0]
+        self.assertEqual(len(stored["hash"]), 64)
+        self.assertNotEqual(stored["hash"], plain)
+        self.assertNotIn(plain, json.dumps(stored))
+        # 列表里不回传明文与哈希
+        listed = self.gw.list_agent_keys()
+        self.assertEqual(len(listed), 1)
+        self.assertNotIn("hash", listed[0])
+        self.assertNotIn("key", listed[0])
+        self.assertEqual(listed[0]["prefix"], plain[:12] + "…")
+
+    def test_validation(self):
+        with self.assertRaises(mg.GatewayError) as cm:
+            self.gw.create_agent_key({"scopes": []})
+        self.assertEqual(cm.exception.status, 400)
+        with self.assertRaises(mg.GatewayError):
+            self.gw.create_agent_key({"scopes": ["send", "root:all"]})
+        with self.assertRaises(mg.GatewayError):
+            self.gw.create_agent_key({"ttl_minutes": 0})
+        with self.assertRaises(mg.GatewayError):
+            self.gw.create_agent_key({"ttl_minutes": 1441})
+        with self.assertRaises(mg.GatewayError):
+            self.gw.create_agent_key({"ttl_minutes": "abc"})
+        with self.assertRaises(mg.GatewayError):
+            self.gw.create_agent_key({"name": "x" * 81})
+
+    def test_scopes_normalized_and_ttl(self):
+        item = self.gw.create_agent_key({"name": "只读", "ttl_minutes": 15, "scopes": ["logs:read", "accounts:read", "logs:read"]})
+        self.assertEqual(item["scopes"], ["accounts:read", "logs:read"])  # 去重 + 按目录顺序
+        self.assertEqual(item["expires_at"] - item["created_at"], 15 * 60)
+        rec = self.gw.authenticate_agent_key(item["key"])
+        self.assertEqual(rec["id"], item["id"])
+        with self.assertRaises(mg.GatewayError) as cm:
+            self.gw.require_agent_scope(rec, "send")
+        self.assertEqual(cm.exception.status, 403)
+        self.assertEqual(cm.exception.code, "forbidden")
+        self.gw.require_agent_scope(rec, "logs:read")  # 不抛异常
+
+    def test_authenticate_touch_and_rejections(self):
+        item = self.gw.create_agent_key({"name": "agent"})
+        rec = self.gw.authenticate_agent_key(item["key"], client="10.0.0.2")
+        self.assertEqual(rec["requests"], 1)
+        self.assertEqual(rec["last_used_at"] > 0, True)
+        self.assertEqual(rec["last_client"], "10.0.0.2")
+        rec2 = self.gw.authenticate_agent_key(item["key"], touch=False)
+        self.assertEqual(rec2["requests"], 1)  # touch=False 不计数
+        # 无效 / 空 / 拿 mgw_ 调用密钥来冒充
+        for bad in ("", "mgk_wrong", self.gw.create_key({"name": "k"})["key"]):
+            with self.assertRaises(mg.GatewayError) as cm:
+                self.gw.authenticate_agent_key(bad)
+            self.assertEqual(cm.exception.status, 401)
+            self.assertEqual(cm.exception.code, "unauthorized")
+        # 吊销 → agent_key_revoked；吊销幂等
+        res = self.gw.revoke_agent_key(item["id"])
+        self.assertEqual(res["item"]["status"], "revoked")
+        self.assertGreater(res["item"]["revoked_at"], 0)
+        again = self.gw.revoke_agent_key(item["id"])
+        self.assertEqual(again["item"]["revoked_at"], res["item"]["revoked_at"])
+        with self.assertRaises(mg.GatewayError) as cm:
+            self.gw.authenticate_agent_key(item["key"])
+        self.assertEqual(cm.exception.code, "agent_key_revoked")
+        with self.assertRaises(mg.GatewayError) as cm:
+            self.gw.revoke_agent_key("ak_missing")
+        self.assertEqual(cm.exception.status, 404)
+
+    def test_expired_key_rejected(self):
+        item = self.gw.create_agent_key({"name": "过期", "ttl_minutes": 1})
+        now = mg.now_ts()
+        with self.gw._lock:
+            self.gw._agent_keys[0]["expires_at"] = now - 5
+            self.gw._save_agent_keys()
+        listed = self.gw.list_agent_keys()[0]
+        self.assertEqual(listed["status"], "expired")
+        self.assertEqual(listed["remaining_seconds"], 0)
+        with self.assertRaises(mg.GatewayError) as cm:
+            self.gw.authenticate_agent_key(item["key"])
+        self.assertEqual(cm.exception.status, 401)
+        self.assertEqual(cm.exception.code, "agent_key_expired")
+
+    def test_old_keys_pruned_on_create(self):
+        old = self.gw.create_agent_key({"name": "old"})
+        fresh = self.gw.create_agent_key({"name": "fresh"})
+        long_ago = mg.now_ts() - (mg.AGENT_KEY_RETENTION_DAYS + 1) * 86400
+        with self.gw._lock:
+            for rec in self.gw._agent_keys:
+                if rec["id"] == old["id"]:
+                    rec["expires_at"] = long_ago
+                    rec["revoked_at"] = long_ago
+            self.gw._save_agent_keys()
+        self.gw.create_agent_key({"name": "new"})
+        ids = [k["id"] for k in self.gw.list_agent_keys()]
+        self.assertNotIn(old["id"], ids)
+        self.assertIn(fresh["id"], ids)
+
+    def test_reload_from_disk(self):
+        item = self.gw.create_agent_key({"name": "重启保留", "scopes": ["send"]})
+        gw2 = mg.Gateway(self.data_dir)
+        self.assertEqual(gw2.list_agent_keys()[0]["id"], item["id"])
+        self.assertEqual(gw2.authenticate_agent_key(item["key"], touch=False)["scopes"], ["send"])
+
+    def test_send_with_agent_key_records_ok_failed(self):
+        self.add(name="A", email="a@163.com")
+        item = self.gw.create_agent_key({"name": "发信 Agent", "scopes": ["send"]})
+        rec = self.gw.authenticate_agent_key(item["key"])
+        principal = {"kind": "agent", "id": rec["id"], "name": rec["name"]}
+        res = self.gw.send({"to": "dest@qq.com", "subject": "s", "text": "t"}, api_key=principal)
+        self.assertTrue(res["ok"])
+        # 失败一次：SMTP 抛异常 → 502，且记到 agent key 的 failed 里
+        FakeSMTP.fail_hosts = {"smtp.163.com": smtplib.SMTPServerDisconnected("boom")}
+        with self.assertRaises(mg.GatewayError):
+            self.gw.send({"to": "dest@qq.com", "subject": "s", "text": "t"}, api_key=principal)
+        stored = json.load(open(self.gw.agent_keys_path, encoding="utf-8"))["keys"][0]
+        self.assertEqual(stored["ok"], 1)
+        self.assertEqual(stored["failed"], 1)
+        self.assertEqual(stored["requests"], 1)  # 发信不重复计 requests（鉴权时已计）
+        # 发送历史里标明是临时 Key 发的
+        hist = self.gw.list_history(limit=5)
+        self.assertEqual(hist[-1]["api_key"], {"id": rec["id"], "name": rec["name"], "kind": "agent"})
+        # 账号统计里的 keys 表不会混入临时 Key
+        self.assertNotIn(rec["id"], self.gw._stats["keys"])
+
+
+class AgentApiTests(unittest.TestCase):
+    """HTTP 层的临时高权限 API：管理侧生成/查看/吊销，Agent 侧 /api/agent/* 与权限校验。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.data_dir = self.tmp.name
+        FakeSMTP.sent = []
+        FakeSMTP.fail_hosts = {}
+        FakeSMTP.bad_auth = set()
+        self._orig_ssl = mg.smtplib.SMTP_SSL
+        self._orig_smtp = mg.smtplib.SMTP
+        mg.smtplib.SMTP_SSL = FakeSMTP
+        mg.smtplib.SMTP = FakeSMTP
+        self.log = mg.Logger("", echo=False)
+        self.gw = mg.Gateway(self.data_dir, self.log)
+        self.gw.settings.update({"API_ENABLED": "0"})
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.admin_srv = web._TCPServer(("127.0.0.1", 0), web.make_handler(self.gw, self.log, admin=True))
+        self.admin_port = self.admin_srv.server_address[1]
+        threading.Thread(target=self.admin_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        self.api_srv = web._TCPServer(("127.0.0.1", 0), web.make_handler(self.gw, self.log, admin=False))
+        self.api_port = self.api_srv.server_address[1]
+        threading.Thread(target=self.api_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+
+    def tearDown(self):
+        for srv in (self.admin_srv, self.api_srv):
+            srv.shutdown()
+            srv.server_close()
+        mg.smtplib.SMTP_SSL = self._orig_ssl
+        mg.smtplib.SMTP = self._orig_smtp
+        self.tmp.cleanup()
+
+    def req(self, port, method, path, body=None, headers=None):
+        url = f"http://127.0.0.1:{port}{path}"
+        data = None
+        hdrs = dict(headers or {})
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            hdrs["Content-Type"] = "application/json"
+        request = urllib.request.Request(url, data=data, method=method, headers=hdrs)
+        try:
+            with self.opener.open(request, timeout=5) as resp:
+                raw = resp.read().decode("utf-8")
+                return resp.status, (json.loads(raw) if raw.strip().startswith("{") else raw)
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8")
+            return exc.code, json.loads(raw)
+
+    def test_admin_create_list_revoke_and_agent_me(self):
+        # 管理侧：目录 + 初始为空
+        code, body = self.req(self.admin_port, "GET", "/api/agent-keys")
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["items"], [])
+        self.assertEqual([s["id"] for s in body["scopes"]], mg.AGENT_SCOPE_IDS)
+        self.assertEqual(body["default_ttl_minutes"], 60)
+        self.assertEqual(body["max_ttl_minutes"], 1440)
+
+        # 管理侧生成：明文只在这里出现一次
+        code, body = self.req(self.admin_port, "POST", "/api/agent-keys", {"name": "给 Agent 调接口", "ttl_minutes": 30, "scopes": ["send", "logs:read"]})
+        self.assertEqual(code, 200, body)
+        item = body["item"]
+        plain = item["key"]
+        self.assertTrue(plain.startswith("mgk_"))
+        self.assertEqual(item["scopes"], ["send", "logs:read"])
+        self.assertEqual(item["expires_at"] - item["created_at"], 30 * 60)
+
+        # 列表里没有明文/哈希
+        code, body = self.req(self.admin_port, "GET", "/api/agent-keys")
+        self.assertEqual(code, 200)
+        self.assertEqual(len(body["items"]), 1)
+        self.assertNotIn(plain, json.dumps(body))
+        self.assertNotIn("hash", body["items"][0])
+        self.assertNotIn("key", body["items"][0])
+
+        # 独立 API 端口不暴露管理侧的 /api/agent-keys
+        code, body = self.req(self.api_port, "GET", "/api/agent-keys")
+        self.assertEqual(code, 404)
+        code, body = self.req(self.api_port, "POST", "/api/agent-keys", {"name": "x"})
+        self.assertEqual(code, 404)
+
+        # Agent 侧：无 Key / 错 Key / 拿 mgw_ 调用密钥冒充 都 401
+        code, body = self.req(self.api_port, "GET", "/api/agent/me")
+        self.assertEqual(code, 401)
+        code, body = self.req(self.api_port, "GET", "/api/agent/me", headers={"X-API-Key": "mgk_nope"})
+        self.assertEqual(code, 401)
+        mgw = self.req(self.admin_port, "POST", "/api/keys", {"name": "普通调用密钥"})[1]["item"]["key"]
+        code, body = self.req(self.api_port, "GET", "/api/agent/me", headers={"X-API-Key": mgw})
+        self.assertEqual(code, 401)
+        self.assertIn("mgw_", body["error"])
+
+        # /api/agent/me：独立端口（X-API-Key）与统一网关（Bearer）都可用
+        code, body = self.req(self.api_port, "GET", "/api/agent/me", headers={"X-API-Key": plain})
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["key"]["id"], item["id"])
+        self.assertEqual(body["key"]["requests"], 1)
+        code, body = self.req(self.admin_port, "GET", "/api/agent/me", headers={"Authorization": "Bearer " + plain})
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["key"]["requests"], 2)
+
+        # 吊销后立即 401 agent_key_revoked
+        code, body = self.req(self.admin_port, "POST", f"/api/agent-keys/{item['id']}/revoke")
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["item"]["status"], "revoked")
+        code, body = self.req(self.api_port, "GET", "/api/agent/me", headers={"X-API-Key": plain})
+        self.assertEqual(code, 401)
+        self.assertEqual(body["code"], "agent_key_revoked")
+
+    def test_scope_enforcement_and_full_agent_flow(self):
+        # 先建一个发件账号（管理侧）
+        code, body = self.req(self.admin_port, "POST", "/api/accounts", {
+            "name": "163 主号", "email": "a@163.com", "smtp_host": "smtp.163.com",
+            "smtp_port": 465, "security": "ssl", "password": "code-a", "daily_limit": 10,
+        })
+        self.assertEqual(code, 200, body)
+        acc_id = body["item"]["id"]
+
+        # 只读临时 Key：只能看账号与日志，不能写、不能发信
+        code, body = self.req(self.admin_port, "POST", "/api/agent-keys", {"name": "只读", "scopes": ["accounts:read", "logs:read"]})
+        ro = body["item"]
+        ro_hdr = {"X-API-Key": ro["key"]}
+        code, body = self.req(self.api_port, "GET", "/api/agent/accounts", headers=ro_hdr)
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["accounts"][0]["id"], acc_id)
+        self.assertNotIn("code-a", json.dumps(body))
+        code, body = self.req(self.api_port, "POST", "/api/agent/accounts", {"name": "x"}, ro_hdr)
+        self.assertEqual(code, 403)
+        self.assertEqual(body["code"], "forbidden")
+        self.assertIn("accounts:write", body["error"])
+        code, body = self.req(self.api_port, "GET", "/api/agent/keys", headers=ro_hdr)
+        self.assertEqual(code, 403)
+        code, body = self.req(self.api_port, "GET", "/api/agent/settings", headers=ro_hdr)
+        self.assertEqual(code, 403)
+        code, body = self.req(self.api_port, "POST", "/api/agent/send", {"to": "x@qq.com", "subject": "s", "text": "t"}, ro_hdr)
+        self.assertEqual(code, 403)
+        # /api/v1/send 用缺 send 权限的临时 Key → 403；/api/v1/accounts 有 accounts:read → 200；/api/v1/stats 有 logs:read → 200
+        code, body = self.req(self.api_port, "POST", "/api/v1/send", {"to": "x@qq.com", "subject": "s", "text": "t"}, ro_hdr)
+        self.assertEqual(code, 403)
+        code, body = self.req(self.api_port, "GET", "/api/v1/accounts", headers=ro_hdr)
+        self.assertEqual(code, 200)
+        code, body = self.req(self.api_port, "GET", "/api/v1/stats", headers=ro_hdr)
+        self.assertEqual(code, 200)
+        code, body = self.req(self.api_port, "GET", "/api/agent/logs?limit=5", headers=ro_hdr)
+        self.assertEqual(code, 200)
+        code, body = self.req(self.api_port, "GET", "/api/agent/stats", headers=ro_hdr)
+        self.assertEqual(code, 200)
+        self.assertTrue(body["ok"])
+        # 只读 Key 不能碰管理侧的临时 Key 接口
+        code, body = self.req(self.api_port, "POST", "/api/agent/agent-keys", {"name": "提权"}, ro_hdr)
+        self.assertEqual(code, 404)
+
+        # 全权限临时 Key：走一遍 Agent 的高权限操作
+        code, body = self.req(self.admin_port, "POST", "/api/agent-keys", {"name": "全权限 Agent"})
+        full = body["item"]
+        full_hdr = {"Authorization": "Bearer " + full["key"]}
+        self.assertEqual(full["scopes"], mg.AGENT_SCOPE_IDS)
+
+        # 发信（/api/agent/send）
+        code, body = self.req(self.api_port, "POST", "/api/agent/send", {"to": "dest@qq.com", "subject": "Agent 告警", "text": "磁盘 92%"}, full_hdr)
+        self.assertEqual(code, 200, body)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["account"]["email"], "a@163.com")
+        self.assertEqual(FakeSMTP.sent[-1]["to"], ["dest@qq.com"])
+        # 发信（/api/v1/send 也认 mgk_，需 send 权限）
+        code, body = self.req(self.api_port, "POST", "/api/v1/send", {"to": "dest@qq.com", "subject": "v1", "text": "t"}, full_hdr)
+        self.assertEqual(code, 200, body)
+
+        # 账号管理：新增 → 修改 → 测试发信 → 删除
+        code, body = self.req(self.api_port, "POST", "/api/agent/accounts", {
+            "name": "备用", "email": "b@163.com", "smtp_host": "smtp.163.com", "password": "code-b",
+        }, full_hdr)
+        self.assertEqual(code, 200, body)
+        new_acc = body["item"]["id"]
+        code, body = self.req(self.api_port, "POST", f"/api/agent/accounts/{new_acc}", {"name": "备用2", "daily_limit": 5}, full_hdr)
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["item"]["name"], "备用2")
+        code, body = self.req(self.api_port, "POST", f"/api/agent/accounts/{new_acc}/test", {"to": "me@qq.com"}, full_hdr)
+        self.assertEqual(code, 200, body)
+        code, body = self.req(self.api_port, "DELETE", f"/api/agent/accounts/{new_acc}", headers=full_hdr)
+        self.assertEqual(code, 200, body)
+
+        # 调用密钥管理：创建（明文一次）→ 列表 → 停用/启用 → 删除；且新建的 mgw_ 能正常发信
+        code, body = self.req(self.api_port, "POST", "/api/agent/keys", {"name": "Agent 建的"}, full_hdr)
+        self.assertEqual(code, 200, body)
+        new_key = body["item"]
+        code, body = self.req(self.api_port, "GET", "/api/agent/keys", headers=full_hdr)
+        self.assertEqual(code, 200)
+        self.assertNotIn(new_key["key"], json.dumps(body))
+        code, body = self.req(self.api_port, "POST", f"/api/agent/keys/{new_key['id']}/toggle", {"enabled": False}, full_hdr)
+        self.assertEqual(code, 200)
+        self.assertFalse(body["item"]["enabled"])
+        code, body = self.req(self.api_port, "POST", f"/api/agent/keys/{new_key['id']}/toggle", {"enabled": True}, full_hdr)
+        self.assertTrue(body["item"]["enabled"])
+        code, body = self.req(self.api_port, "POST", "/api/v1/send", {"to": "x@qq.com", "subject": "mgw", "text": "t"}, {"X-API-Key": new_key["key"]})
+        self.assertEqual(code, 200, body)
+        code, body = self.req(self.api_port, "DELETE", f"/api/agent/keys/{new_key['id']}", headers=full_hdr)
+        self.assertEqual(code, 200, body)
+
+        # 日志 / 统计 / 设置
+        code, body = self.req(self.api_port, "GET", "/api/agent/logs?limit=10&status=ok", headers=full_hdr)
+        self.assertEqual(code, 200)
+        self.assertGreaterEqual(len(body["logs"]), 3)
+        self.assertTrue(all(r["status"] == "ok" for r in body["logs"]))
+        code, body = self.req(self.api_port, "GET", "/api/agent/stats", headers=full_hdr)
+        self.assertEqual(code, 200)
+        self.assertEqual(body["totals"]["requests"], 4)  # agent/send + v1/send(mgk) + 账号测试发信 + v1/send(mgw)
+        code, body = self.req(self.api_port, "GET", "/api/agent/settings", headers=full_hdr)
+        self.assertEqual(code, 200)
+        self.assertEqual(body["settings"]["api_port"], 18765)
+        code, body = self.req(self.api_port, "POST", "/api/agent/settings", {"cooldown_minutes": 9, "max_attempts": 2}, full_hdr)
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["settings"]["cooldown_minutes"], 9)
+        self.assertEqual(body["settings"]["max_attempts"], 2)
+
+        # 临时 Key 的统计：请求数 = 鉴权次数，成功/失败 = 发信结果
+        listed = [k for k in self.req(self.admin_port, "GET", "/api/agent-keys")[1]["items"] if k["id"] == full["id"]][0]
+        self.assertEqual(listed["ok"], 2)
+        self.assertEqual(listed["failed"], 0)
+        self.assertGreaterEqual(listed["requests"], 10)
+        self.assertGreater(listed["last_used_at"], 0)
+
+        # 过期：手工把有效期改到过去 → 401 agent_key_expired
+        with self.gw._lock:
+            for rec in self.gw._agent_keys:
+                if rec["id"] == full["id"]:
+                    rec["expires_at"] = mg.now_ts() - 1
+            self.gw._save_agent_keys()
+        code, body = self.req(self.api_port, "GET", "/api/agent/me", headers=full_hdr)
+        self.assertEqual(code, 401)
+        self.assertEqual(body["code"], "agent_key_expired")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

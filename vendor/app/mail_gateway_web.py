@@ -26,12 +26,16 @@ except ImportError:  # pragma: no cover
     UnixStreamServer = None  # type: ignore
 
 from mail_gateway import (
+    AGENT_KEY_TTL_DEFAULT,
+    AGENT_KEY_TTL_MAX,
+    AGENT_KEY_TTL_MIN,
     APP_NAME,
     APP_VERSION,
     DEFAULT_API_BIND,
     DEFAULT_API_PORT,
     GatewayError,
     Logger,
+    agent_scopes_payload,
     fmt_time,
 )
 
@@ -194,6 +198,34 @@ def make_handler(gw, log, admin: bool):
                 raise GatewayError(401, "unauthorized", "API Key 无效或已删除")
             return rec
 
+        def _agent_auth(self, scope=None):
+            """校验临时高权限 Key（mgk_…），并检查权限范围；每次调用都会记一次请求与最近使用时间。"""
+            rec = gw.authenticate_agent_key(_extract_api_key(self), touch=True, client=self.address_string())
+            if scope:
+                gw.require_agent_scope(rec, scope)
+            return rec
+
+        def _api_v1_principal(self, scope, required=True):
+            """发信 / 只读 v1 接口的调用方：mgw_ 调用密钥，或带对应权限的 mgk_ 临时高权限 Key。"""
+            plain = _extract_api_key(self)
+            if plain.strip().startswith("mgk_"):
+                rec = self._agent_auth(scope)
+                return {"kind": "agent", "id": rec["id"], "name": rec.get("name", "")}
+            rec = gw.verify_key(plain)
+            if rec is None and required:
+                if not plain.strip():
+                    raise GatewayError(401, "unauthorized", "缺少 API Key：请在请求头带上 X-API-Key（或在管理界面「API 接入」里创建）")
+                raise GatewayError(401, "unauthorized", "API Key 无效或已删除")
+            return rec
+
+        def _require_v1_key(self, scope):
+            """独立 API 端口的只读 v1 接口：mgw_ 调用密钥直接放行，mgk_ 临时 Key 需要对应权限。"""
+            plain = _extract_api_key(self)
+            if plain.strip().startswith("mgk_"):
+                self._agent_auth(scope)
+                return
+            self._require_key()
+
         def _serve_static(self, filename, ctype, head_only=False, raw_path=""):
             full = os.path.join(web_dir(), filename)
             try:
@@ -251,12 +283,16 @@ def make_handler(gw, log, admin: bool):
                 return self._json(200, {"ok": True, "app": APP_NAME, "version": APP_VERSION})
             if path == "/api/v1/accounts":
                 if not admin:
-                    self._require_key()
+                    self._require_v1_key("accounts:read")
                 return self._json(200, {"ok": True, "day": gw.stats_view()["day"], "accounts": gw.list_accounts()})
             if path == "/api/v1/stats":
                 if not admin:
-                    self._require_key()
+                    self._require_v1_key("logs:read")
                 return self._json(200, self._stats_payload())
+
+            # ---- 给 Agent 的临时高权限 API（两种入口都可用，必须带 mgk_ 临时 Key） ----
+            if path.startswith("/api/agent/"):
+                return self._route_agent("GET", path, qs)
 
             if not admin:
                 return self._json(404, {"ok": False, "code": "not_found", "error": "not found"})
@@ -267,6 +303,15 @@ def make_handler(gw, log, admin: bool):
 
             if path == "/api/overview":
                 return self._json(200, gw.overview())
+            if path == "/api/agent-keys":
+                return self._json(200, {
+                    "ok": True,
+                    "items": gw.list_agent_keys(),
+                    "scopes": agent_scopes_payload(),
+                    "default_ttl_minutes": AGENT_KEY_TTL_DEFAULT,
+                    "min_ttl_minutes": AGENT_KEY_TTL_MIN,
+                    "max_ttl_minutes": AGENT_KEY_TTL_MAX,
+                })
             if path == "/api/accounts":
                 return self._json(200, {"ok": True, "accounts": gw.list_accounts()})
             if path == "/api/keys":
@@ -294,20 +339,29 @@ def make_handler(gw, log, admin: bool):
 
             # ---- 发信 API（两种入口都可用） ----
             if path == "/api/v1/send":
-                api_key = None
-                if not admin:
-                    api_key = self._require_key()
-                else:
-                    # 经飞牛统一网关调用时免 Key（登录态由飞牛校验）；如果带了 Key 也按其统计
-                    api_key = gw.verify_key(_extract_api_key(self))
+                # 经飞牛统一网关调用且没带 Key 时免 Key（登录态由飞牛校验）；
+                # 带了 Key 则按 Key 统计：mgw_ 调用密钥，或带 send 权限的 mgk_ 临时高权限 Key
+                api_key = self._api_v1_principal("send", required=not admin)
                 result = gw.send(body, api_key=api_key, source="api")
                 result["ok"] = True
                 return self._json(200, result)
+
+            # ---- 给 Agent 的临时高权限 API（两种入口都可用，必须带 mgk_ 临时 Key） ----
+            if path.startswith("/api/agent/"):
+                return self._route_agent("POST", path, {}, body)
 
             if not admin:
                 return self._json(404, {"ok": False, "code": "not_found", "error": "not found"})
 
             # ---- 管理接口 ----
+            if path == "/api/agent-keys" and method == "POST":
+                item = gw.create_agent_key(body)
+                return self._json(200, {"ok": True, "item": item})
+
+            m = re.match(r"^/api/agent-keys/([A-Za-z0-9_\-]+)/revoke$", path)
+            if m and method == "POST":
+                return self._json(200, gw.revoke_agent_key(m.group(1)))
+
             if path == "/api/accounts" and method == "POST":
                 item = gw.add_account(body)
                 return self._json(200, {"ok": True, "item": item})
@@ -366,7 +420,99 @@ def make_handler(gw, log, admin: bool):
             result["ok"] = True
             return result
 
+        # ---- 给 Agent 的临时高权限 API（/api/agent/*，用 mgk_ 临时 Key 鉴权） ----
+        def _route_agent(self, method, path, qs, body=None):
+            body = body if isinstance(body, dict) else {}
+            sub = path[len("/api/agent/"):].strip("/")
+
+            if sub == "me" and method == "GET":
+                rec = self._agent_auth(None)
+                return self._json(200, {
+                    "ok": True,
+                    "key": gw.public_agent_key(rec),
+                    "server": {"app": APP_NAME, "version": APP_VERSION, "time": fmt_time(int(__import__("time").time()))},
+                    "scopes": agent_scopes_payload(),
+                })
+
+            if sub == "send" and method == "POST":
+                rec = self._agent_auth("send")
+                principal = {"kind": "agent", "id": rec["id"], "name": rec.get("name", "")}
+                result = gw.send(body, api_key=principal, source="agent")
+                result["ok"] = True
+                return self._json(200, result)
+
+            if sub == "accounts":
+                if method == "GET":
+                    self._agent_auth("accounts:read")
+                    return self._json(200, {"ok": True, "day": gw.stats_view()["day"], "accounts": gw.list_accounts()})
+                if method == "POST":
+                    self._agent_auth("accounts:write")
+                    item = gw.add_account(body)
+                    return self._json(200, {"ok": True, "item": item})
+
+            m = re.match(r"^accounts/([A-Za-z0-9_\-]+)/test$", sub)
+            if m and method == "POST":
+                self._agent_auth("accounts:write")
+                return self._json(200, self._account_test(m.group(1), body))
+
+            m = re.match(r"^accounts/([A-Za-z0-9_\-]+)$", sub)
+            if m:
+                if method in ("POST", "PUT"):
+                    self._agent_auth("accounts:write")
+                    item = gw.update_account(m.group(1), body)
+                    return self._json(200, {"ok": True, "item": item})
+                if method == "DELETE":
+                    self._agent_auth("accounts:write")
+                    return self._json(200, gw.delete_account(m.group(1)))
+
+            if sub == "keys":
+                if method == "GET":
+                    self._agent_auth("keys:read")
+                    return self._json(200, {"ok": True, "keys": gw.list_keys()})
+                if method == "POST":
+                    self._agent_auth("keys:write")
+                    item = gw.create_key(body)
+                    return self._json(200, {"ok": True, "item": item})
+
+            m = re.match(r"^keys/([A-Za-z0-9_\-]+)/toggle$", sub)
+            if m and method == "POST":
+                self._agent_auth("keys:write")
+                return self._json(200, gw.toggle_key(m.group(1), body.get("enabled")))
+
+            m = re.match(r"^keys/([A-Za-z0-9_\-]+)$", sub)
+            if m and method == "DELETE":
+                self._agent_auth("keys:write")
+                return self._json(200, gw.delete_key(m.group(1)))
+
+            if sub == "logs" and method == "GET":
+                self._agent_auth("logs:read")
+                limit = 100
+                try:
+                    limit = int((qs.get("limit") or ["100"])[0] or 100)
+                except ValueError:
+                    limit = 100
+                account = (qs.get("account") or [""])[0]
+                status = (qs.get("status") or [""])[0]
+                return self._json(200, {"ok": True, "logs": gw.list_history(limit=limit, account=account, status=status)})
+
+            if sub == "stats" and method == "GET":
+                self._agent_auth("logs:read")
+                return self._json(200, self._stats_payload())
+
+            if sub == "settings":
+                if method == "GET":
+                    self._agent_auth("settings:read")
+                    return self._json(200, {"ok": True, "settings": gw.settings_view(), "api": gw.api_status})
+                if method in ("POST", "PUT"):
+                    self._agent_auth("settings:write")
+                    saved = gw.save_settings(body)
+                    return self._json(200, {"ok": True, "settings": saved, "api": gw.api_status})
+
+            return self._json(404, {"ok": False, "code": "not_found", "error": "not found"})
+
         def _route_delete(self, path):
+            if path.startswith("/api/agent/"):
+                return self._route_agent("DELETE", path, {})
             if not admin:
                 return self._json(404, {"ok": False, "code": "not_found", "error": "not found"})
             m = re.match(r"^/api/accounts/([A-Za-z0-9_\-]+)$", path)

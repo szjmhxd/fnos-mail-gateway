@@ -8,6 +8,9 @@
 主要概念：
 - 账号（account）：一个公共邮箱的 SMTP 配置（发件地址、SMTP 服务器、授权码/密码、日额度）。
 - 调用密钥（api key）：发给脚本/服务的凭据（形如 mgw_xxxx），发信 API 用它鉴权。
+- 临时高权限 Key（agent key）：给 Agent 临时用的高权限凭据（形如 mgk_xxxx_xxxx），带有效期（1~1440 分钟）
+  和权限范围（权限勾选），可调用 /api/agent/* 管理账号、调用密钥、日志与设置；完整明文只在生成时返回一次，
+  库里只存 SHA-256 哈希，过期或被吊销后立即失效。
 - 自动均衡：不指定发件账号时，在可用账号池里按「剩余额度加权」的平滑加权轮询挑选；
   未设置日额度的账号按已知额度账号的平均剩余参与；所有账号都未设置额度时退化为严格交替轮询。
 - 失败切换：自动模式下某个账号发送失败会进入冷却并换下一个账号重试（最多 MAX_ATTEMPTS 个）。
@@ -59,6 +62,29 @@ SETTINGS_ORDER = [
     ("PUBLIC_URL", "", "可选的对外访问地址（仅用于界面展示 curl 示例，例如 http://100.100.10.77:18765）"),
 ]
 SETTINGS_DEFAULTS = {key: default for key, default, _ in SETTINGS_ORDER}
+
+# 临时高权限 Agent Key：权限范围（顺序即界面展示顺序）
+AGENT_SCOPES = [
+    ("send", "发送邮件", "调用 /api/agent/send 或 /api/v1/send 发信（同样走自动均衡与失败切换）"),
+    ("accounts:read", "查看发件账号", "查看邮箱账号列表、今日用量与状态（授权码不回传）"),
+    ("accounts:write", "管理发件账号", "新增、修改、删除、停用邮箱账号，测试账号发信"),
+    ("keys:read", "查看调用密钥", "查看 mgw_ 调用密钥列表与统计（不含明文）"),
+    ("keys:write", "管理调用密钥", "创建、启停、删除 mgw_ 调用密钥（明文只在创建时返回一次）"),
+    ("logs:read", "查看发送记录", "查看发送历史、失败原因、统计与今日用量"),
+    ("settings:read", "查看网关设置", "查看 API 端口、失败冷却、重试次数、对外地址等设置"),
+    ("settings:write", "修改网关设置", "修改 API 端口、失败冷却、重试次数、对外地址等设置（立即生效）"),
+]
+AGENT_SCOPE_IDS = [sid for sid, _name, _desc in AGENT_SCOPES]
+AGENT_SCOPE_NAMES = {sid: name for sid, name, _desc in AGENT_SCOPES}
+AGENT_KEY_TTL_DEFAULT = 60
+AGENT_KEY_TTL_MIN = 1
+AGENT_KEY_TTL_MAX = 1440
+AGENT_KEY_RETENTION_DAYS = 30
+AGENT_KEY_PREFIX = "mgk_"
+
+
+def agent_scopes_payload() -> list[dict]:
+    return [{"id": sid, "name": name, "description": desc} for sid, name, desc in AGENT_SCOPES]
 
 
 # ---------------------------------------------------------------------------
@@ -317,11 +343,13 @@ class Gateway:
         self.accounts_path = os.path.join(data_dir, "accounts.json")
         self.stats_path = os.path.join(data_dir, "stats.json")
         self.keys_path = os.path.join(data_dir, "api-keys.json")
+        self.agent_keys_path = os.path.join(data_dir, "agent-keys.json")
         self.history_path = os.path.join(data_dir, "history.jsonl")
         self._lock = threading.RLock()
         self._accounts: list[dict] = self._load_accounts()
         self._stats: dict = self._load_stats()
         self._keys: list[dict] = self._load_keys()
+        self._agent_keys: list[dict] = self._load_agent_keys()
         self._rr: dict[str, int] = {}  # 平滑加权轮询的当前权重（内存态，重启清零即可）
         self.api_status = {"running": False, "enabled": self.settings.bool("API_ENABLED", True),
                            "bind": self.settings.get("API_BIND", DEFAULT_API_BIND) or DEFAULT_API_BIND,
@@ -373,6 +401,14 @@ class Gateway:
 
     def _save_keys(self) -> None:
         atomic_write_json(self.keys_path, {"keys": self._keys}, 0o600)
+
+    def _load_agent_keys(self) -> list[dict]:
+        data = read_json(self.agent_keys_path, {"keys": []})
+        items = data.get("keys") if isinstance(data, dict) else None
+        return [k for k in (items or []) if isinstance(k, dict) and k.get("id") and k.get("hash")]
+
+    def _save_agent_keys(self) -> None:
+        atomic_write_json(self.agent_keys_path, {"keys": self._agent_keys}, 0o600)
 
     def _astat(self, account_id: str) -> dict:
         table = self._stats["accounts"]
@@ -639,6 +675,167 @@ class Gateway:
                 if rec.get("enabled", True) and hmac_compare(digest, rec.get("hash", "")):
                     return rec
         return None
+
+    # ------------------------- 临时高权限 Agent Key -------------------------
+    def _find_agent_key(self, key_id: str) -> dict | None:
+        for rec in self._agent_keys:
+            if rec.get("id") == key_id:
+                return rec
+        return None
+
+    @staticmethod
+    def agent_key_status(rec: dict, now: int | None = None) -> str:
+        now = now_ts() if now is None else now
+        if int(rec.get("revoked_at", 0) or 0) > 0:
+            return "revoked"
+        if int(rec.get("expires_at", 0) or 0) <= now:
+            return "expired"
+        return "active"
+
+    def public_agent_key(self, rec: dict, now: int | None = None) -> dict:
+        """对外展示的临时 Key 信息（永不包含明文与哈希）。"""
+        now = now_ts() if now is None else now
+        status = self.agent_key_status(rec, now)
+        expires_at = int(rec.get("expires_at", 0) or 0)
+        scopes = set(rec.get("scopes") or [])
+        return {
+            "id": rec["id"],
+            "name": rec.get("name", ""),
+            "prefix": rec.get("prefix", ""),
+            "scopes": [sid for sid in AGENT_SCOPE_IDS if sid in scopes],
+            "status": status,
+            "created_at": int(rec.get("created_at", 0) or 0),
+            "expires_at": expires_at,
+            "revoked_at": int(rec.get("revoked_at", 0) or 0),
+            "last_used_at": int(rec.get("last_used_at", 0) or 0),
+            "remaining_seconds": max(0, expires_at - now) if status == "active" else 0,
+            "requests": int(rec.get("requests", 0) or 0),
+            "ok": int(rec.get("ok", 0) or 0),
+            "failed": int(rec.get("failed", 0) or 0),
+        }
+
+    def list_agent_keys(self) -> list[dict]:
+        with self._lock:
+            now = now_ts()
+            items = [self.public_agent_key(rec, now) for rec in self._agent_keys]
+        items.sort(key=lambda item: item.get("created_at", 0), reverse=True)
+        return items
+
+    def _prune_agent_keys(self, now: int) -> None:
+        """清理过期/吊销超过保留期（默认 30 天）的临时 Key 记录（内存态，随下次保存落盘）。"""
+        cutoff = now - AGENT_KEY_RETENTION_DAYS * 86400
+        keep: list[dict] = []
+        for rec in self._agent_keys:
+            dead_at = int(rec.get("revoked_at", 0) or 0) or int(rec.get("expires_at", 0) or 0)
+            if dead_at and dead_at < cutoff:
+                continue
+            keep.append(rec)
+        if len(keep) != len(self._agent_keys):
+            self._agent_keys[:] = keep
+
+    def create_agent_key(self, payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            payload = {}
+        with self._lock:
+            now = now_ts()
+            name = _short_text(payload.get("name", ""), "用途 / 领取人", 80) or "未命名临时 Key"
+            ttl = _as_int(payload.get("ttl_minutes", AGENT_KEY_TTL_DEFAULT), "有效期（分钟）",
+                          AGENT_KEY_TTL_MIN, AGENT_KEY_TTL_MAX)
+            raw_scopes = payload.get("scopes")
+            if raw_scopes is None:
+                raw_scopes = list(AGENT_SCOPE_IDS)
+            elif isinstance(raw_scopes, str):
+                raw_scopes = [part.strip() for part in raw_scopes.split(",") if part.strip()]
+            if not isinstance(raw_scopes, list) or not raw_scopes:
+                raise GatewayError(400, "bad_request", "请至少勾选一项权限范围")
+            wanted: set[str] = set()
+            for item in raw_scopes:
+                sid = str(item).strip()
+                if sid not in AGENT_SCOPE_NAMES:
+                    raise GatewayError(400, "bad_request", f"未知的权限范围：{sid}")
+                wanted.add(sid)
+            scopes = [sid for sid in AGENT_SCOPE_IDS if sid in wanted]
+
+            self._prune_agent_keys(now)
+            existing = {rec["id"] for rec in self._agent_keys}
+            kid = secrets.token_hex(4)
+            while kid in existing:
+                kid = secrets.token_hex(4)
+            plain = f"{AGENT_KEY_PREFIX}{kid}_{secrets.token_urlsafe(32)}"
+            rec = {
+                "id": "ak_" + kid,
+                "name": name,
+                "prefix": plain[:12] + "…",
+                "hash": hashlib.sha256(plain.encode("utf-8")).hexdigest(),
+                "scopes": scopes,
+                "created_at": now,
+                "expires_at": now + ttl * 60,
+                "revoked_at": 0,
+                "last_used_at": 0,
+                "requests": 0,
+                "ok": 0,
+                "failed": 0,
+            }
+            self._agent_keys.append(rec)
+            self._save_agent_keys()
+            self.log(f"生成临时高权限 Key「{name}」({rec['id']})，有效期 {ttl} 分钟，权限 {', '.join(scopes)}")
+            result = self.public_agent_key(rec, now)
+            result["key"] = plain  # 明文只在生成时返回一次
+            return result
+
+    def revoke_agent_key(self, key_id: str) -> dict:
+        with self._lock:
+            rec = self._find_agent_key(key_id)
+            if rec is None:
+                raise GatewayError(404, "agent_key_not_found", "临时 Key 不存在")
+            if not int(rec.get("revoked_at", 0) or 0):
+                rec["revoked_at"] = now_ts()
+                self._save_agent_keys()
+                self.log(f"吊销临时高权限 Key「{rec.get('name', '')}」({key_id})")
+            return {"ok": True, "item": self.public_agent_key(rec)}
+
+    def authenticate_agent_key(self, plain: str, touch: bool = True, client: str = "") -> dict:
+        """校验临时高权限 Key（mgk_…）：无效/过期/已吊销分别抛 401 对应错误码；成功返回 Key 记录。"""
+        plain = (plain or "").strip()
+        if not plain:
+            raise GatewayError(401, "unauthorized", "缺少临时 Key：请在请求头带上 X-API-Key 或 Authorization: Bearer")
+        if not plain.startswith(AGENT_KEY_PREFIX):
+            raise GatewayError(401, "unauthorized", "这不是临时高权限 Key（应以 mgk_ 开头）；调用发信接口请用 mgw_ 调用密钥")
+        digest = hashlib.sha256(plain.encode("utf-8")).hexdigest()
+        with self._lock:
+            now = now_ts()
+            matched = None
+            for rec in self._agent_keys:
+                if hmac_compare(digest, rec.get("hash", "")):
+                    matched = rec
+                    break
+            if matched is None:
+                raise GatewayError(401, "unauthorized", "临时 Key 无效")
+            status = self.agent_key_status(matched, now)
+            if status == "revoked":
+                raise GatewayError(401, "agent_key_revoked", "临时 Key 已被吊销")
+            if status == "expired":
+                raise GatewayError(401, "agent_key_expired", "临时 Key 已过期，请重新生成")
+            if touch:
+                matched["last_used_at"] = now
+                matched["requests"] = int(matched.get("requests", 0) or 0) + 1
+                if client:
+                    matched["last_client"] = str(client)[:64]
+                self._save_agent_keys()
+            return dict(matched)
+
+    def require_agent_scope(self, rec: dict, scope: str) -> None:
+        if scope not in (rec.get("scopes") or []):
+            label = AGENT_SCOPE_NAMES.get(scope, scope)
+            raise GatewayError(403, "forbidden", f"临时 Key 缺少权限：{label}（{scope}）")
+
+    def _record_agent_send(self, key_id: str, success: bool) -> None:
+        rec = self._find_agent_key(key_id)
+        if rec is None:
+            return
+        field = "ok" if success else "failed"
+        rec[field] = int(rec.get(field, 0) or 0) + 1
+        self._save_agent_keys()
 
     # ------------------------- 选号与均衡 -------------------------
     def _eligible(self, exclude: set[str] | None = None):
@@ -955,10 +1152,14 @@ class Gateway:
             else:
                 self._stats["today_failed"] = int(self._stats.get("today_failed", 0)) + 1
             if api_key:
-                ks = self._kstat(api_key["id"])
-                ks["requests"] = int(ks.get("requests", 0)) + 1
-                ks["ok" if success else "failed"] = int(ks.get("ok" if success else "failed", 0)) + 1
-                ks["last_used_at"] = now_ts()
+                if api_key.get("kind") == "agent":
+                    # 临时高权限 Key：requests 已在鉴权时计数，这里只记成功/失败
+                    self._record_agent_send(api_key.get("id", ""), success)
+                else:
+                    ks = self._kstat(api_key["id"])
+                    ks["requests"] = int(ks.get("requests", 0)) + 1
+                    ks["ok" if success else "failed"] = int(ks.get("ok" if success else "failed", 0)) + 1
+                    ks["last_used_at"] = now_ts()
             self._save_stats()
 
         last_account = success_acc if success_acc is not None else None
@@ -985,7 +1186,8 @@ class Gateway:
             "error": "" if success else ((last_attempt or {}).get("error") or self._empty_pool_message(reasons)["message"]),
             "attempts": attempts,
             "duration_ms": duration_ms,
-            "api_key": {"id": api_key["id"], "name": api_key.get("name", "")} if api_key else None,
+            "api_key": (dict({"id": api_key["id"], "name": api_key.get("name", "")},
+                             **({"kind": "agent"} if api_key.get("kind") == "agent" else {})) if api_key else None),
         }
         self._append_history(record)
 
