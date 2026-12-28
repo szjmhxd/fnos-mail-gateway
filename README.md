@@ -1,10 +1,11 @@
 # 邮件网关（mail-gateway）for 飞牛 fnOS
 
-原生 fnOS 服务应用（`.fpk`）：把**多个公共邮箱（163 / QQ / 139 等）的 SMTP 授权码集中成一个发信池**，对外只暴露**一条发信 API**。任何脚本或服务（青龙、Webhook Hub、监控告警、签到脚本……）只需要调用它，不用再关心每个邮箱的授权码、额度与谁在发。
+原生 fnOS 服务应用（`.fpk`）：把**多个公共邮箱（163 / QQ / 139 等）的 SMTP 授权码集中成一个发信池**，对外暴露**一条发信 API**与一个**「邮箱式」SMTP 收信端口**。任何脚本或服务（青龙、Webhook Hub、监控告警、签到脚本……）或只支持 SMTP 发信的原生工具（如原生 BetterGI）只需要把请求/邮件交给它，不用再关心每个邮箱的授权码、额度与谁在发。
 
-- 想从**指定邮箱**发？`from` 传邮箱地址 / 账号 ID / 账号名称。
+- 想从**指定邮箱**发？`from` 传邮箱地址 / 账号 ID / 账号名称（SMTP 收信时填的发件人邮箱与某个账号一致即固定用它）。
 - 不指定？**自动均衡**：填了「每日额度」的账号按今日**剩余额度加权**（额度多的多发、少的少发）；没填额度的账号按已知额度账号的平均剩余参与；全都没填就**严格交替轮询**。发送失败自动**冷却**该账号并换下一个，最多尝试 `MAX_ATTEMPTS` 个。
 - **每个接入方（会话）一个专属密钥**：BetterGI、Epic 领取、Webhook Hub 里的一个会话……都建一个「会话」，同一个会话下的多个脚本 / 定时任务共用一个 `mgw_` 密钥；每个会话都有**请求数 / 今日成功失败 / 累计成功失败 / 成功率 / 最近使用时间**统计，发送记录可按会话筛选，密钥可复制、轮换（旧密钥立即失效）、停用。
+- **像邮箱一样接入（1.3.0）**：原生 [BetterGI](https://github.com/babalae/better-genshin-impact) 的「邮件通知」只支持 SMTP，现在把它的 SMTP 服务器填成 NAS、端口 `2525`、用户名填会话标识、密码填会话专属 `mgw_` 密钥即可——网关校验后帮你选账号、自动均衡并记账，BetterGI 侧不用改任何东西。
 - 每个授权码（账号）和每个会话也都有**请求数 / 成功 / 失败 / 最近错误 / 最近使用时间**统计；另有发送历史（可按账号、成功/失败、会话筛选）。
 - 纯 Python 3 标准库，**不依赖 Docker、不打包数据库**；管理界面接入**飞牛统一网关**（只走 Unix Socket，管理界面不占 TCP 端口、不需要访问令牌或密码），从飞牛桌面图标在飞牛 Web 弹窗打开，工具栏「独立页面」可在浏览器新标签页独立打开并复用飞牛登录态。
 
@@ -16,6 +17,12 @@
 
 - **授权码池**：每个账号保存名称、发件邮箱、SMTP 服务器 / 端口 / 加密方式（SSL / STARTTLS / 不加密）、授权码、发件人显示名、每日额度、启用开关、备注。支持 **测试发送**（真实走一次 SMTP）；授权码过期时在「编辑」里粘贴新的即可，账号 ID 与统计不变。
 - **会话（接入方，1.2.0 新增，页面逻辑参考 [webhook-hub](https://github.com/szjmhxd/webhook-hub) 的「会话」）**：一个会话 = 一个接入方（如 BetterGI、Epic 免费游戏领取、Webhook Hub 里的某个会话），会话标识形如 `bettergi`（字母 / 数字 / 中划线 / 下划线，1~40 字符），可填显示名称与备注。新建会话即生成一把专属 `mgw_` 密钥：明文保存在 `sessions.json`（0600），可在「会话」页随时复制；**轮换**会换新密钥（会话 ID、统计与历史继续累计）并让旧密钥立即失效；**停用**会话等同于停用它的密钥（停用 / 轮换 / 删除后的旧密钥再调用发信接口返回 401 `unauthorized`）；**删除**会话会连同密钥一起删除。同一会话下的多个脚本 / 定时任务共用一个密钥，请求统计（今日成功 / 失败、累计成功 / 失败、成功率、最近使用）与发信记录都归到该会话下。「记录」页可按会话筛选；「接入」页不再单独管理密钥列表，而是引导到「会话」页复制密钥。升级到 1.2.0 时，已有但没有会话归属的旧调用密钥会**自动迁移**成同名标识的会话（旧密钥继续有效，但库里只有哈希，界面上只显示前缀 `mgw_xxxx…` 并提示「轮换密钥」后才有可复制的新密钥）。
+- **像邮箱一样用：SMTP 收信（1.3.0）**：内置一个轻量 SMTP 收信服务（默认 `0.0.0.0:2525`，可在「设置」里开关、改地址与端口并热生效），让只支持 SMTP 发信的工具把本网关当成一个普通邮箱：
+  - **认证**：必须 `AUTH`（PLAIN / LOGIN）后才能发信，未认证 `MAIL FROM` 一律 `530`（不是开放中继）；密码必须是某个启用会话的专属 `mgw_` 密钥（轮换 / 停用后立即失效），用户名填会话标识（如 `bettergi`，也可填会话 ID 或 `bettergi@任意后缀`）；认证失败 `535`，连续失败 5 次断开。
+  - **只明文、无 STARTTLS / SSL**：`EHLO` 只通告 `AUTH PLAIN LOGIN`、`SIZE 20971520`、`8BITMIME`，**故意不通告 STARTTLS**——BetterGI 内置的 MailKit 按端口选加密方式（465 强制 SSL、587 强制 STARTTLS、25 不加密、其它端口自动协商），所以端口填 2525 时看到服务器不支持 STARTTLS 会自动明文继续并认证；请只在局域网 / Tailscale 内开放，不要映射到公网。
+  - **投递规则**：按 MIME 解析主题、HTML / 纯文本正文与附件（如 BetterGI 截图，附件总大小 ≤ 10 MB，整封 ≤ 20 MB），交给与 HTTP API 同一套账号池发送：`From` / `MAIL FROM` 的邮箱地址若是某个已启用的发件账号 → 按「指定邮箱」用该账号发；否则**自动均衡**（与 HTTP API 共用轮询位置、冷却、重试）。真正发出时 `From` 地址会改写成所选用账号的邮箱，发件人显示名保留。
+  - **归属与记录**：记到认证所用会话名下（`source="smtp"`），计入会话的请求 / 成功 / 失败与今日计数；发送记录在「记录」页带「SMTP 收信」标记，可按会话筛选。上游发送失败返回 `451`（或额度用完 `452`、无可用账号等 `451`），参数 / 正文 / 附件问题返回 `552` / `554`（永久失败），不会生成成功记录。
+  - 原生 BetterGI 的邮件通知字段：SMTP 服务器 = NAS 地址、SMTP 端口 = `2525`、SMTP 用户名 = 会话标识、SMTP 密码 / 授权码 = 会话专属 `mgw_` 密钥、发件人邮箱 / 名称任意（发件人邮箱若与某个账号一致则固定用该账号）、收件人邮箱 = 你的 QQ 邮箱。
 - **给 Agent 的临时高权限 Key（1.1.0 新增，参考 [webhook-hub](https://github.com/szjmhxd/webhook-hub) 的临时 Key 设计）**：在「接入」页生成形如 `mgk_<8位ID>_<随机串>` 的临时 Key，填写用途 / 领取人、有效期（1~1440 分钟，默认 60）并勾选权限范围（`send`、`sessions:read/write`、`accounts:read/write`、`keys:read/write`、`logs:read`、`settings:read/write`）。完整明文只在生成时显示一次，库里只存 SHA-256；过期或被吊销立即失效（401 `agent_key_expired` / `agent_key_revoked`），缺权限返回 403 `forbidden`。列表展示生效中 / 已过期 / 已吊销、剩余时间、请求与成功 / 失败统计，可两步确认吊销；过期或吊销超过 30 天的记录在下次生成时自动清理。Agent 可拿它调用 `/api/agent/*` 管理账号、调用密钥、查看日志统计与读改设置，但**不能**管理临时 Key 本身（防止提权）。
 - **两种发信模式**
   - **自动均衡**（不传 `from`）：平滑加权轮询（Smooth Weighted Round-Robin）。权重 = 今日剩余额度；未知额度的账号权重 = 已知额度账号的平均剩余；全部未知时权重都为 1 → 等价于严格交替轮询。只会选「启用、不在冷却、未超今日额度」的账号。
@@ -38,7 +45,7 @@
 - 管理界面只监听飞牛统一网关的 Unix Socket（`$TRIM_APPDEST/app.sock`、`$TRIM_PKGVAR/app.sock`），manifest 里不写 `service_port`；界面本身没有任何 TCP 端口，也没有访问令牌或额外密码，登录态由飞牛校验（与 [xiaomi-camera-viewer](https://github.com/szjmhxd/xiaomi-camera-viewer)、[fnos-port-manager](https://github.com/szjmhxd/fnos-port-manager) 一致）。
 - 飞牛桌面弹窗打开的是**无尾斜杠**地址 `/app/mail-gateway`。相对路径的 `app.css` / `app.js` / `favicon.svg` 会被浏览器解析到 `/app/` 下而 404，出现「页面无样式、图标超大、按钮无响应」。1.0.1 起服务端返回 `index.html` 时自动注入 `<base href="/<前缀>/">`（`cmd/main` 导出 `MAIL_GATEWAY_BASE_PATH=/app/mail-gateway`；未设置时按请求路径前缀推断），CSP 的 `base-uri` 为 `'self'`，静态资源 404 会写 WARN 日志。做法与 [epic-claimer-fpk v1.3.0](https://github.com/szjmhxd/epic-claimer-fpk/releases/tag/v1.3.0) 的修复相同。
 - 工具栏「独立页面打开」用 `location.origin + BASE + hash` 拼出网关绝对地址，同样免端口、免令牌。
-- 唯一额外监听的是独立发信 API 端口（默认 18765，需要调用密钥，可在「设置」里改或关掉）。
+- 额外监听的只有两个需要密钥的端口：独立发信 API 端口（默认 18765，`mgw_` / `mgk_` 密钥）和 1.3.0 新增的 SMTP 收信端口（默认 2525，会话专属 `mgw_` 密钥；只在局域网 / Tailscale 内使用），两者都能在「设置」里改或关掉。
 
 | 概览 · 浅色 | 概览 · 深色 |
 | --- | --- |
@@ -51,8 +58,12 @@
 | ![账号](docs/screenshots/accounts-desktop-light.png) | ![添加账号](docs/screenshots/account-sheet.png) |
 | **记录（按会话筛选）** | **接入（API 说明，密钥改在「会话」页）** |
 | ![记录-按会话筛选](docs/screenshots/logs-session-desktop-light.png) | ![接入](docs/screenshots/api-desktop-light.png) |
-| **设置（端口、均衡与快速发信测试）** | **手机宽度** |
-| ![设置](docs/screenshots/settings-desktop-light.png) | ![手机宽度](docs/screenshots/overview-mobile-light.png) ![手机宽度-账号](docs/screenshots/accounts-mobile-light.png) |
+| **设置（端口、SMTP 收信、均衡与快速发信）** | **手机宽度** |
+| ![设置](docs/screenshots/settings-desktop-light.png) | ![手机宽度](docs/screenshots/overview-mobile-light.png) ![手机宽度-会话](docs/screenshots/sessions-mobile-light.png) |
+| **像邮箱一样接入（SMTP 收信，1.3.0）** | **SMTP 收信 · 深色** |
+| ![SMTP 收信](docs/screenshots/api-smtp-desktop-light.png) | ![SMTP 收信-深色](docs/screenshots/api-smtp-desktop-dark.png) |
+| **SMTP 收信端口设置** | **设置 · 手机宽度** |
+| ![SMTP 设置](docs/screenshots/settings-smtp-desktop-light.png) | ![设置-手机宽度](docs/screenshots/settings-mobile-light.png) |
 
 **临时高权限 Key（给 Agent 用，1.1.0）**
 
@@ -64,12 +75,12 @@
 
 | 页面 | 能做什么 |
 | --- | --- |
-| **概览** | 今日成功 / 失败、可用账号、已知剩余额度、累计请求；发信 API 与管理界面接入状态；各账号就绪 / 冷却中 / 今日额度已用完 / 已停用状态与今日用量进度条；最近 8 条发送结果 |
+| **概览** | 今日成功 / 失败、可用账号、已知剩余额度、累计请求；发信 API、**SMTP 收信（邮箱式，1.3.0）**与管理界面接入状态（运行中 / 预览模式 / 未开启 / 未运行）；各账号就绪 / 冷却中 / 今日额度已用完 / 已停用状态与今日用量进度条；最近 8 条发送结果 |
 | **账号** | 账号卡片（授权码是否已保存、今日用量进度、累计成功 / 失败 / 成功率 / 最近使用、最近错误）；添加 / 编辑（弹层表单，保存按钮固定在底部）、启用开关、**测试发送**（填收件人真实发一封）、两步确认删除 |
-| **会话**（1.2.0） | 接入方列表：头像首字母、显示名称、启用 / 已停用徽章、会话标识、创建时间与备注；专属 `mgw_` 密钥行（可一键**复制密钥**；从旧版本迁移、只存过哈希的会话显示前缀 `mgw_xxxx…` 并提示轮换）；今日成功 / 失败、累计成功 / 失败、成功率、最近使用；操作：查看记录（跳到记录页并只显示该会话）、编辑（标识 / 名称 / 备注 / 启用）、轮换密钥（两步确认，旧密钥立即失效）、启用开关、删除（两步确认，连同密钥一起删除）；右上角「新建会话」弹层（标识、显示名称、备注、启用开关，新建即生成密钥） |
-| **记录** | 全部 / 成功 / 失败分段筛选 + 按账号下拉筛选 + **按会话下拉筛选**；每条显示主题、时间、脱敏后的发件人 → 收件人、耗时、结果，以及所属会话（`· 会话 BetterGI`）；失败原因红字展示；「自动均衡 · 尝试了 N 个账号」提示；「加载更多」最多到 1000 条 |
-| **接入** | 发信接口地址与运行状态、两种发信方式说明、自动均衡 / 指定邮箱两条可一键复制的 `curl` 示例、请求字段表、响应示例与错误码说明；**发信密钥按会话管理**卡片（引导到「会话」页复制专属密钥，不再单独列密钥）；**临时高权限 Key**：给 Agent 用的 `mgk_` 临时 Key（用途 / 领取人、有效期、权限范围勾选、明文只显示一次、状态与吊销、调用示例） |
-| **设置** | 独立 API 端口开关 / 监听地址 / 端口 / 对外访问地址；失败冷却分钟数与单次最多尝试账号数；保存后立即生效（端口会热重启）；**快速发信测试**（可选自动均衡或指定账号） |
+| **会话**（1.2.0） | 接入方列表：头像首字母、显示名称、启用 / 已停用徽章、会话标识、创建时间与备注；专属 `mgw_` 密钥行（可一键**复制密钥**；从旧版本迁移、只存过哈希的会话显示前缀 `mgw_xxxx…` 并提示轮换），下方提示该会话作 SMTP 登录时的用户名（标识）/ 密码（同专属密钥）；今日成功 / 失败、累计成功 / 失败、成功率、最近使用；操作：查看记录（跳到记录页并只显示该会话）、编辑（标识 / 名称 / 备注 / 启用）、轮换密钥（两步确认，旧密钥立即失效）、启用开关、删除（两步确认，连同密钥一起删除）；右上角「新建会话」弹层（标识、显示名称、备注、启用开关，新建即生成密钥） |
+| **记录** | 全部 / 成功 / 失败分段筛选 + 按账号下拉筛选 + **按会话下拉筛选**；每条显示主题、时间、脱敏后的发件人 → 收件人、耗时、结果，以及所属会话（`· 会话 BetterGI`）；SMTP 收信发来的记录标「SMTP 收信」；失败原因红字展示；「自动均衡 · 尝试了 N 个账号」提示；「加载更多」最多到 1000 条 |
+| **接入** | 发信接口地址与运行状态、两种发信方式说明、自动均衡 / 指定邮箱两条可一键复制的 `curl` 示例、请求字段表、响应示例与错误码说明；**发信密钥按会话管理**卡片（引导到「会话」页复制专属密钥，不再单独列密钥）；**像邮箱一样接入（SMTP 收信，1.3.0）**：SMTP 收信状态、服务器 / 端口 / 加密（明文）/ 用户名 / 密码 / 发件人六项参数、可直接照填的**原生 BetterGI 邮件通知**配置示例与说明；**临时高权限 Key**：给 Agent 用的 `mgk_` 临时 Key（用途 / 领取人、有效期、权限范围勾选、明文只显示一次、状态与吊销、调用示例） |
+| **设置** | 独立 API 端口开关 / 监听地址 / 端口 / 对外访问地址；**SMTP 收信端口（像邮箱一样接入）**：开关、监听地址、端口（默认 2525，与 API 端口相同会被拦截）；失败冷却分钟数与单次最多尝试账号数；保存后立即生效（端口会热重启）；**快速发信测试**（可选自动均衡或指定账号） |
 
 ## 安装与首次使用
 
@@ -80,9 +91,10 @@
    - QQ 邮箱：`smtp.qq.com`，`465`，`SSL/TLS`，授权码来自 QQ 邮箱「设置 → 账号 → POP3/IMAP/SMTP 服务 → 生成授权码」。QQ 邮箱要求 `From` 与登录账号一致（本应用默认如此）。
    - 139 邮箱：`smtp.139.com`，`465`，`SSL/TLS`。
    - 保存后点该账号的「**测试发送**」填自己的 QQ 邮箱收一封，确认授权码可用。
-4. 进入「**接入**」页 → **新建密钥** → 复制一次性显示的 `mgw_…` 明文保存好。
-   - 需要让 Agent 临时帮你改账号 / 建密钥 / 查日志时：在同一页「**临时高权限 Key**」→「生成临时 Key」→ 填用途、有效期、勾选权限范围 → 复制一次性显示的 `mgk_…` 发给它；用完点「吊销」或等它过期。
+4. 进入「**会话**」页 → **新建会话**（如 `bettergi`、`qinglong`）→ 生成专属 `mgw_` 密钥，点「复制密钥」保存好；同一会话下的多个脚本 / 定时任务共用这一把。
+   - 需要让 Agent 临时帮你改账号 / 改会话 / 查日志时：在「**接入**」页「**临时高权限 Key**」→「生成临时 Key」→ 填用途、有效期、勾选权限范围 → 复制一次性显示的 `mgk_…` 发给它；用完点「吊销」或等它过期。
 5. 用 `curl` 或脚本调用 `http://<飞牛局域网/Tailscale IP>:18765/api/v1/send`（或在「设置」里换端口 / 关掉端口，改走飞牛网关地址 `http://<飞牛地址>/app/mail-gateway/api/v1/send`）。
+6. 只支持 SMTP 发信的工具（如**原生 BetterGI**）：在「会话」页建一个会话（如 `bettergi`）并复制明文密钥 → 在 BetterGI「设置 → 通知 → 邮件通知」填：SMTP 服务器 = NAS 局域网或 Tailscale IP（如 `100.100.10.77`）、SMTP 端口 = `2525`、SMTP 用户名 = 会话标识（如 `bettergi`）、SMTP 密码 / 授权码 = 该会话的 `mgw_` 密钥、收件人 = 你的 QQ 邮箱，加密选项保持默认不勾（本网关在 2525 只提供明文，BetterGI 会自动明文认证）。发完后到「记录」页能看到一条带「SMTP 收信」标记的成功记录。
 
 > 以 163 发 QQ 为例：先在账号里添加 163（授权码）和 QQ（授权码），QQ 免费额度比 163 高时把 163 的每日额度填小、QQ 填大，不传 `from` 的请求就会自动按剩余额度倾斜；不知道额度就留 0，会按账号交替轮询。
 
@@ -181,15 +193,58 @@ curl -X POST "http://100.100.10.77:18765/api/v1/send" \
 | 503 | `no_account` | 还没有配置任何启用的发件账号 |
 | 503 | `all_cooldown` | 所有账号都在失败冷却中，`message` 会提示大约多少秒后可重试（冷却时长可在设置里改，0 = 不冷却） |
 
+### 像邮箱一样接入：SMTP 收信（1.3.0）
+
+有些工具只支持 SMTP 发信（原生 BetterGI 的邮件通知就是，内置 MailKit），不能发 HTTP 请求。本网关于是也监听一个 SMTP 收信端口，把它当普通邮箱填即可：
+
+| 项目 | 值 |
+| --- | --- |
+| 服务器 | NAS 的局域网 / Tailscale IP（如 `100.100.10.77`；默认监听 `0.0.0.0`，可在设置里改 `SMTP_BIND`） |
+| 端口 | `2525`（默认，设置里可改 `SMTP_PORT` 或关闭 `SMTP_ENABLED=0`） |
+| 加密 | 无（明文，不提供 SSL / STARTTLS；请只在局域网 / Tailscale 内使用，不要把 2525 映射到公网） |
+| 认证 | 必须认证：`AUTH PLAIN` 或 `AUTH LOGIN`；未认证 `MAIL FROM` 返回 `530`，不做开放中继；同一连接认证失败 5 次后 `421` 断开 |
+| 用户名 | 会话标识（如 `bettergi`；也可填会话 ID、`bettergi@任意后缀` 或留空）；填反了（密钥当用户名）也能识别 |
+| 密码 | 该会话的专属 `mgw_` 密钥（必须是启用会话的密钥；`mgk_` 临时 Key 不可用；轮换或停用后立即失效） |
+| 发件人 | 任意；若邮件 `From` 或 `MAIL FROM` 的邮箱与某个**已启用发件账号**的邮箱一致 → 固定用该账号发送，否则自动均衡（与 HTTP API 共用轮询位置、冷却、失败重试） |
+| 限制 | 整封邮件 ≤ 20 MB，附件总大小沿用 10 MB，收件人总数 ≤ 50，连接空闲 120 秒超时 |
+
+原生 BetterGI 的「设置 → 通知 → 邮件通知」就这样填：SMTP 服务器 `100.100.10.77`、SMTP 端口 `2525`、SMTP 用户名 `bettergi`、SMTP 密码 = 会话专属密钥、From Email 任意、To Email 你的 QQ 邮箱。BetterGI 按 MailKit 规则：非 465/587/25 端口进入 Auto，发现服务器不提供 STARTTLS 会自动明文继续，然后看到 `AUTH PLAIN LOGIN` 用用户名 / 密码认证，发完 `QUIT`。（若把 BetterGI 的端口误填成 465 或 587，MailKit 会强制要求 SSL / STARTTLS 而失败——请用 2525。）
+
+网关处理流程：解析主题、HTML / 纯文本正文与附件（BetterGI 的截图 `screenshot.jpg` 作为附件保留），交给账号池发送，成功返回 `250 2.0.0 Ok: queued as <发送记录 id>`；发送记录归属到认证所用会话名下（`source="smtp"`），在「记录」页显示「SMTP 收信」标记并可按会话筛选。
+
+SMTP 错误与 HTTP 错误对应：参数 / 邮件内容问题（缺正文、附件过大等）→ `554 5.6.0` / `552`，额度和全部失败（429 / 502 / 503）→ `452 4.3.1` / `451 4.3.0`（可稍后重试），未认证 → `530 5.7.0`，认证失败 → `535 5.7.8`。没有正文的邮件按「无正文」拒绝（`554`），不会产生发送记录。
+
+Python 快速验证（把 `<会话标识>`、`<会话专属密钥>` 换成真实值）：
+
+```python
+import smtplib
+from email.message import EmailMessage
+from email.utils import formatdate
+
+msg = EmailMessage()
+msg["From"] = "bettergi@example.com"   # 任意；与账号邮箱一致则固定用该账号
+msg["To"] = "you@qq.com"
+msg["Subject"] = "SMTP 收信测试"
+msg["Date"] = formatdate(localtime=True)
+msg.set_content("这是一封经 SMTP 收信端口转发的测试邮件")
+
+with smtplib.SMTP("100.100.10.77", 2525, timeout=20) as s:
+    s.ehlo()
+    s.login("<会话标识>", "<会话专属密钥>")
+    s.send_message(msg)
+```
+
 ### 其他接口
 
 | 接口 | 鉴权 | 说明 |
 | --- | --- | --- |
-| `GET /api/health` | 否 | `{ "ok": true, "app": "mail-gateway", "version": "1.2.0" }` |
+| `GET /api/health` | 否 | `{ "ok": true, "app": "mail-gateway", "version": "1.3.0" }` |
 | `GET /api/v1/accounts` | 独立端口需 Key | 账号列表（不含授权码）与当前统计日；`mgk_` 需 `accounts:read` |
 | `GET /api/v1/stats` | 独立端口需 Key | 总计、按账号统计、按密钥统计、已知剩余额度；`mgk_` 需 `logs:read` |
 
 管理接口（仅飞牛网关 / `--web` 预览可见，界面自己在用）：`GET /api/overview`、`GET|POST /api/accounts`、`POST|PUT|DELETE /api/accounts/<id>`、`POST /api/accounts/<id>/test`、`GET|POST /api/sessions`、`POST|PUT /api/sessions/<id>`、`POST /api/sessions/<id>/toggle`、`POST /api/sessions/<id>/rotate`、`DELETE /api/sessions/<id>`、`GET|POST /api/keys`（旧版调用密钥接口，新建时会自动建一个同名会话）、`POST /api/keys/<id>/toggle`、`DELETE /api/keys/<id>`、`GET /api/logs?limit=&account=&status=&session=`、`GET|POST /api/settings`、`POST /api/actions/send`、`GET|POST /api/agent-keys`、`POST /api/agent-keys/<id>/revoke`。
+
+`GET /api/overview` 从 1.3.0 起多一个 `smtp` 状态对象（与 `api` 同构：`enabled / bind / port / running / preview / error`）；`GET|POST /api/settings`（以及对应 Agent settings 接口）的请求与响应包含 `smtp_enabled`、`smtp_bind`、`smtp_port` 与 `smtp` 状态。
 
 **会话接口（v1.2.0）**
 
@@ -198,6 +253,7 @@ curl -X POST "http://100.100.10.77:18765/api/v1/send" \
 - `POST|PUT /api/sessions/<id>`（`<id>` 可用会话 ID 或会话标识）body 可含 `name` / `display_name` / `remark` / `enabled`（改 `name` 会同步改名绑定的调用密钥记录，统计与历史不受影响）。
 - `POST /api/sessions/<id>/toggle` body `{enabled}`；`POST /api/sessions/<id>/rotate` 生成新密钥（记录 ID 不变，旧密钥立即失效）；`DELETE /api/sessions/<id>` 连同专属密钥与统计一起删除。
 - `GET /api/logs?session=<会话 ID 或标识>` 只返回该会话的记录；会话不存在时返回空数组。
+- SMTP 收信登录也按会话：用户名可填会话标识 / 会话 ID / `标识@任意后缀`（或留空），密码必须是该会话启用中的专属 `mgw_` 密钥；认证成功后发送记录与统计都归到该会话名下（`source="smtp"`），详见上文「像邮箱一样接入：SMTP 收信」。
 
 **旧版调用密钥自动迁移**：首次以 1.2.0 启动时，`api-keys.json` 里还没有归属会话的密钥会各自生成一个同名标识的会话（名称里的空格等非法字符替换成 `-`，重名加 `-2` 后缀），`key_available=false`、`key` 为空，`display_name` 与启停状态沿用旧密钥名称与状态。旧密钥**继续有效**，调用方无需改动；但因为旧版只存了哈希，界面上只显示前缀，需要「轮换密钥」后才有可复制的新明文（轮换后旧明文立即失效，调用方要换成新密钥）。
 
@@ -226,8 +282,8 @@ curl -X POST "http://100.100.10.77:18765/api/v1/send" \
 | `DELETE /api/agent/keys/<id>` | `keys:write` | 删除调用密钥（同步删除其会话） |
 | `GET /api/agent/logs?limit=&account=&status=&session=` | `logs:read` | 发送历史（`session` 为会话 ID 或会话标识，可用于按会话筛选） |
 | `GET /api/agent/stats` | `logs:read` | 汇总、按账号、按调用密钥统计 |
-| `GET /api/agent/settings` | `settings:read` | 网关设置与 API 端口状态 |
-| `POST /api/agent/settings` | `settings:write` | 修改设置（端口变更会立即热重启独立 API 端口） |
+| `GET /api/agent/settings` | `settings:read` | 网关设置、API 端口状态与 SMTP 收信端口状态（`smtp`） |
+| `POST /api/agent/settings` | `settings:write` | 修改设置（端口变更会立即热重启独立 API 端口 / SMTP 收信端口；可传 `smtp_enabled` / `smtp_bind` / `smtp_port`） |
 
 ```bash
 curl "http://100.100.10.77:18765/api/agent/me" -H "X-API-Key: mgk_你的临时Key"
@@ -254,7 +310,7 @@ curl -X POST "http://100.100.10.77:18765/api/agent/send" \
 
 | 文件 | 说明 |
 | --- | --- |
-| `mail-gateway.env` | 配置：`API_ENABLED=1`、`API_BIND=0.0.0.0`、`API_PORT=18765`、`COOLDOWN_MINUTES=5`、`MAX_ATTEMPTS=3`、`PUBLIC_URL=`（留空自动用访问域名 + 端口）。界面「设置」保存时同步写回并热生效；手动编辑后需重启应用 |
+| `mail-gateway.env` | 配置：`API_ENABLED=1`、`API_BIND=0.0.0.0`、`API_PORT=18765`、`SMTP_ENABLED=1`、`SMTP_BIND=0.0.0.0`、`SMTP_PORT=2525`、`COOLDOWN_MINUTES=5`、`MAX_ATTEMPTS=3`、`PUBLIC_URL=`（留空自动用访问域名 + 端口）。界面「设置」保存时同步写回并热生效；手动编辑后需重启应用 |
 | `accounts.json` | 发件账号（含 SMTP 授权码原文，权限 600） |
 | `api-keys.json` | 调用密钥（仅 `sha256` 哈希 + 前缀，权限 600） |
 | `sessions.json` | 会话（接入方）：会话标识 / 显示名 / 备注 / 绑定的 `key_id` / **专属 `mgw_` 密钥明文**（用于在会话页复制，旧版迁移来的为空）/ 启停状态（权限 600，1.2.0 新增） |
@@ -284,13 +340,15 @@ python3 /var/apps/mail-gateway/target/mail_gateway.py --data-dir /tmp/mgw --web 
 - **会话密钥（`mgw_`）明文保存在 `sessions.json`（0600，仅 root 可读）**：1.2.0 起为了让「会话」页能随时复制密钥，专属密钥明文与会话记录存在一起；`api-keys.json` 仍只存 SHA-256 用于校验。会话页仅经飞牛统一网关（需飞牛登录态）访问，接口不会在日志里打印明文；拿到会话明文等同于拿到发信权限，泄露后在会话页「轮换密钥」即可让旧密钥立即失效。
 - **临时高权限 Key（`mgk_`）权限很大**（可增删账号、增删会话与密钥、改设置）：只发给需要临时维护的 Agent，按最小权限勾选 scope、有效期尽量短（默认 60 分钟，最长 24 小时），用完可在列表里吊销或等它过期；不要写进仓库、聊天记录或日志，也不要暴露到公网。`sessions:read` 可看到会话的 `mgw_` 密钥明文，按需授予。
 - **独立 API 端口（18765）是明文 HTTP**，`X-API-Key` 会以明文经过网络：只建议在局域网 / Tailscale / WireGuard 等可信网络内使用，**不要直接映射到公网**；可把 `API_BIND` 改成 `127.0.0.1`（只允许本机）或在「设置」里关闭该端口，改走飞牛统一网关（由飞牛校验登录态）。
+- **SMTP 收信端口（2525）是明文 SMTP，且必须认证后才可发信**：密码是本应用的会话专属 `mgw_` 密钥（不是你的邮箱授权码），认证失败 5 次断开；但仍然**只建议在局域网 / Tailscale 内使用，不要把 2525 映射到公网**（公网暴露会让人爆破或窃听会话密钥）。如果某会话密钥只用于 BetterGI 这类 SMTP 客户端，泄露后在会话页「轮换密钥」即可立即作废旧密码。
+- **SMTP 收信按认证后的会话记账和限权**，不能像开放中继那样任意指定发件人：`From` 只能决定「像 HTTP 的 `from` 一样固定某个已启用账号」或「走自动均衡」，实际发出的 `From` 永远是账号池里已配置的邮箱，不会替任何人冒名发信。
 - 管理界面经飞牛统一网关访问，没有额外密码；能登录飞牛同一用户体系的人都能打开（与摄像头回放台 / 飞牛小管家一致）。
 - 本应用只做「按你配置的授权码通过该邮箱的官方 SMTP 发信」，不会绕过邮箱自身的频率与额度限制；请合理填写每日额度，避免账号被服务商风控。
 
 ## 从源码构建与测试
 
 ```bash
-# 1. 单元测试（43 个，纯标准库，不需网络；FakeSMTP 替代真实 SMTP）
+# 1. 单元测试（49 个，纯标准库，不需网络；FakeSMTP 替代真实 SMTP）
 python -W ignore -m unittest discover -s tests
 
 # 2. 前端语法检查 + 对比度校验（Apple HIG）
@@ -299,7 +357,7 @@ node C:/Users/szjm/.agents/skills/apple-design/scripts/contrast.mjs vendor/app/u
 
 # 3. 打包 fpk（输出 dist/mail-gateway_<版本>_all.fpk 与 dist/SHA256SUMS.txt）
 node scripts/build-fpk.mjs
-node scripts/build-fpk.mjs --version 1.2.0 --platform all
+node scripts/build-fpk.mjs --version 1.3.0 --platform all
 
 # 4. 重新生成图标（需要 ffmpeg）
 FFMPEG=/path/to/ffmpeg python scripts/make_icons.py
@@ -313,7 +371,7 @@ FFMPEG=/path/to/ffmpeg python scripts/make_icons.py
 
 | 项目 | 许可证 | 参考点 |
 | --- | --- | --- |
-| [tsfoni/SmartRelay](https://github.com/tsfoni/SmartRelay) | — | SMTP 负载均衡中继的思路：多上游账号池、按日额度跟踪并每日自动重置、额度耗尽用 `452` 拒绝、上游失败自动切换与冷却、结构化日志。本项目把它做成飞牛 fpk，并把入站从 SMTP 换成 HTTP JSON API + 调用密钥统计 |
+| [tsfoni/SmartRelay](https://github.com/tsfoni/SmartRelay) | — | SMTP 负载均衡中继的思路：多上游账号池、按日额度跟踪并每日自动重置、额度耗尽用 `452` 拒绝、上游失败自动切换与冷却、结构化日志。本项目把它做成飞牛 fpk，并以 HTTP JSON API 为主要入口；1.3.0 又补回「邮箱式」SMTP 收信，方便只支持 SMTP 的客户端（如原生 BetterGI） |
 | [oreste-abizera/smtp-relay-api](https://github.com/oreste-abizera/smtp-relay-api) | — | 「HTTP → SMTP 桥」的接口形态：用一条 HTTP 接口把邮件提交给后台 SMTP 池 |
 | [knadh/smtppool](https://github.com/knadh/smtppool) | MIT | SMTP 连接池的工程实践（连接复用 / 超时 / 错误分类思路）；本项目为每次尝试新建短连接（单次请求量小、更简单可靠） |
 | [szjmhxd/xiaomi-camera-viewer](https://github.com/szjmhxd/xiaomi-camera-viewer)、[szjmhxd/fnos-port-manager](https://github.com/szjmhxd/fnos-port-manager) | — | 飞牛 fpk 的打包结构、飞牛统一网关（`app.sock` + `gatewayPrefix` + iframe）接入方式、桌面弹窗与「独立页面打开」方式、Apple HIG 风格界面基座 |
@@ -327,6 +385,7 @@ mail-gateway/
 ├── vendor/app/
 │   ├── mail_gateway.py          # 后端：账号池 / 均衡 / 发送 / 统计 / 历史 / 配置 / CLI
 │   ├── mail_gateway_web.py      # Web 与 API 层：飞牛网关 unix socket、独立 API 端口、管理接口
+│   ├── mail_gateway_smtp.py     # 1.3.0：邮箱式 SMTP 收信（AUTH PLAIN/LOGIN → 解析 MIME → 交给账号池）
 │   └── ui/                      # 管理界面（index.html / app.css / app.js / favicon.svg）
 ├── fpk/
 │   ├── manifest                 # appname=mail-gateway，platform=all，ctl_stop=true（无 service_port）
@@ -339,7 +398,7 @@ mail-gateway/
 │   ├── build-fpk.mjs            # 零依赖 fpk 打包器
 │   ├── make_icons.py            # ffmpeg 缩放图标
 │   ├── icon_source.svg / .png   # 图标源图（1024×1024 透明底）
-├── tests/test_core.py           # 43 个 unittest
+├── tests/test_core.py           # 49 个 unittest
 ├── docs/screenshots/            # README 界面截图
 ├── AGENTS.md                    # 开发约定
 └── LICENSE                      # MIT
@@ -347,6 +406,7 @@ mail-gateway/
 
 ## 更新记录
 
+- **1.3.0**（2026-12-28）· 新增「邮箱式」SMTP 收信（`vendor/app/mail_gateway_smtp.py`，纯标准库）：默认监听 `0.0.0.0:2525`，`AUTH PLAIN / LOGIN` 必需（用户名 = 会话标识 / 会话 ID / `标识@后缀` / 空，密码 = 该会话的专属 `mgw_` 密钥；`mgk_` 不可用；未认证 `MAIL FROM` 返回 530，连续认证失败 5 次断开），只提供明文、故意不通告 STARTTLS，兼容原生 BetterGI（MailKit）的 Auto 加密协商；解析 MIME 主题 / HTML / 纯文本 / 附件（≤ 10 MB，整封 ≤ 20 MB），`From` 邮箱与某个已启用账号一致则固定该账号，否则与 HTTP API 共用自动均衡、冷却与重试；记录归属认证会话（`source="smtp"`），计入会话统计，「记录」页显示「SMTP 收信」并按会话筛选；新增配置项 `SMTP_ENABLED=1`、`SMTP_BIND=0.0.0.0`、`SMTP_PORT=2525`（`/api/settings`、`/api/overview` 与 Agent settings 均返回 `smtp` 状态；SMTP 与 API 端口相同会被拦截返回 400）；界面「概览 / 设置 / 接入 / 会话 / 记录」全面接入 SMTP 状态与原生 BetterGI 填法，设置页可开关、改地址与端口并热生效。新增 `SmtpInboundTests`（6 个：设置默认 / 校验 / 端口冲突、会话用户名变体校验、原始 EHLO/AUTH LOGIN/STARTTLS 502/530/550/535/503 协议会话、自动均衡 + 固定账号 + HTML/附件转发 + 会话统计与历史 + 451/554 失败、热改端口 / 关闭 / 恢复、管理接口 settings/overview 含 smtp），共 49 个测试。升级保留 `/var/apps/mail-gateway/var` 下全部数据（无新增数据文件）；安装脚本会往 `mail-gateway.env` 补上 `SMTP_*` 三项，局域网 / Tailscale 内默认可用 2525，无需手动改配置。
 - **1.2.0**（2026-12-26）· 新增「会话（接入方）」：每个会话（如 BetterGI、Epic 免费游戏领取、Webhook Hub 的一个会话）一个专属 `mgw_` 发信密钥，同一会话下的多个脚本 / 定时任务共用一个；「会话」页可新建 / 编辑 / 复制密钥 / 轮换（旧密钥立即失效）/ 启停 / 删除，卡片展示今日成功失败、累计成功失败、成功率与最近使用；「记录」页可按会话筛选，每条记录带所属会话；「接入」页改为引导到「会话」页复制密钥；临时高权限 Key 新增 `sessions:read` / `sessions:write` 权限与 `/api/agent/sessions*` 接口，`/api/agent/logs` 支持 `session` 参数；`/api/overview` 增加 `sessions` 列表与 `summary.sessions`；每天 0 点同时清零会话的今日成功 / 失败计数。升级时已有调用密钥自动迁移成同名会话（旧密钥继续有效，需在会话页轮换后才有可复制的新明文）。新增 `SessionTests` 与 `AgentApiTests.test_session_api_admin_and_agent`（共 43 个测试）。升级保留 `/var/apps/mail-gateway/var` 下全部数据（新增 `sessions.json`）。
 - **1.1.0**（2026-12-26）· 新增「给 Agent 的临时高权限 Key」：`mgk_` 临时 Key（用途 / 领取人、有效期 1~1440 分钟、权限范围勾选、明文只显示一次、库里只存 SHA-256、过期 / 吊销立即失效、列表状态与两步确认吊销）；新增 `/api/agent/*` 高权限接口（me / send / accounts / keys / logs / stats / settings，按 scope 授权），`/api/v1/send`、`/api/v1/accounts`、`/api/v1/stats` 也接受带对应权限的 `mgk_` Key；「接入」页新增临时 Key 区块与生成弹层。新增 `AgentKeyTests`、`AgentApiTests`（共 37 个测试）。升级保留 `/var/apps/mail-gateway/var` 下全部数据（新增 `agent-keys.json`）。
 

@@ -38,7 +38,7 @@ import traceback
 from datetime import datetime
 
 APP_NAME = "mail-gateway"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 DEFAULT_API_PORT = 18765
 DEFAULT_API_BIND = "0.0.0.0"
 DEFAULT_SMTP_IN_PORT = 2525
