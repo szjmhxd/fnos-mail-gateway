@@ -368,7 +368,7 @@
   }
 
   function logRow(rec) {
-    var sub = fmtTime(rec.ts) + ' · ' + maskAddr(rec.from || '—') + ' → ' + addrListText(rec.to) + (rec.session ? ' · 会话 ' + (rec.session.display_name || rec.session.name || '') : '');
+    var sub = fmtTime(rec.ts) + ' · ' + maskAddr(rec.from || '—') + ' → ' + addrListText(rec.to) + (rec.session ? ' · 会话 ' + (rec.session.display_name || rec.session.name || '') : '') + (rec.source === 'smtp' ? ' · SMTP 收信' : '');
     var right = el('div', { class: 'row-end' },
       logBadge(rec),
       el('span', { class: 't-caption-1 t-secondary', text: rec.ok ? ('耗时 ' + rec.duration_ms + ' ms') : (rec.duration_ms + ' ms') }));
@@ -426,12 +426,22 @@
     view.appendChild(grid);
 
     // API 状态
+    var smtpInfo = ov.smtp || {};
+    var smtpText = smtpInfo.running
+      ? '运行中 · ' + smtpInfo.bind + ':' + smtpInfo.port + ' · 用户名=会话标识，密码=会话专属密钥'
+      : (smtpInfo.preview ? '本地预览模式未启动（部署到飞牛后按设置监听）' : (!smtpInfo.enabled ? '未开启（可在「设置」里打开）' : ('启动失败：' + (smtpInfo.error || '未知原因'))));
+    var smtpBadge = smtpInfo.running ? badge('ok', '运行中', 'checkCircle') : (smtpInfo.preview ? badge('muted', '预览模式', 'minus') : (smtpInfo.enabled ? badge('bad', '未运行', 'alert') : badge('muted', '未开启', 'minus')));
     var apiCard = el('div', { class: 'card' },
       el('div', { class: 'list-row', style: { padding: '4px 0' } },
         el('div', { class: 'row-label' },
           el('span', { class: 't-headline', text: '发信 API' }),
           el('small', { text: apiText })),
         apiInfo.running ? badge('ok', '运行中', 'checkCircle') : (apiInfo.preview ? badge('muted', '预览模式', 'minus') : (apiInfo.enabled ? badge('bad', '未运行', 'alert') : badge('muted', '未开启', 'minus')))),
+      el('div', { class: 'list-row', style: { padding: '4px 0' } },
+        el('div', { class: 'row-label' },
+          el('span', { class: 't-headline', text: 'SMTP 收信（邮箱式）' }),
+          el('small', { text: smtpText })),
+        smtpBadge),
       el('div', { class: 'list-row', style: { padding: '4px 0' } },
         el('div', { class: 'row-label' },
           el('span', { class: 't-headline', text: '管理界面' }),
@@ -598,7 +608,7 @@
       el('button', { class: 'btn btn--prominent btn--small', type: 'button', onclick: function () { openSessionSheet(null); } }, icon('plus'), '新建会话')));
     view.appendChild(el('div', { class: 'card' },
       el('p', { class: 't-subhead', style: { margin: '0 0 6px' }, text: '每个会话代表一个接入方（如 BetterGI、Epic 领取）。会话有专属的 mgw_ 发信密钥：调用 /api/v1/send 时放在 X-API-Key 请求头里，统计和发送记录都按会话归属。' }),
-      el('p', { class: 't-footnote t-secondary', style: { margin: '0' }, text: '同一会话里的多个脚本或定时任务共用一个密钥；停用会话等同于停用它的密钥，轮换后旧密钥立即失效。' })));
+      el('p', { class: 't-footnote t-secondary', style: { margin: '0' }, text: '同一会话里的多个脚本或定时任务共用一个密钥；停用会话等同于停用它的密钥，轮换后旧密钥立即失效。原生 BetterGI 等只支持 SMTP 发信的工具也能用它：SMTP 用户名填会话标识、密码填专属密钥（端口与填法见「接入」页）。' })));
 
     if (!list.length) {
       view.appendChild(emptyBlock('sessions', '还没有会话', '新建第一个会话（例如 bettergi、epic-claimer），把专属密钥填到 Webhook Hub 的「邮件网关」通知渠道或自己的脚本里。',
@@ -633,6 +643,12 @@
     } else {
       body.push(el('div', { class: 'sess-key-hint', text: '专属密钥 ' + (s.key_prefix || '（未知前缀）') + ' · 旧密钥只存过哈希，无法再次查看明文；点「轮换密钥」生成可复制的新密钥（旧密钥随即失效）。' }));
     }
+    body.push(el('div', { class: 'sess-smtp' },
+      'SMTP 登录：用户名 ',
+      el('code', { class: 'inline-code', text: s.name }),
+      ' · 密码 ',
+      s.key_available ? '同上方专属密钥' : '同专属密钥（轮换后才有明文）',
+      ' · 端口见「设置 / 接入」'));
 
     body.push(el('div', { class: 'acct-stats' },
       el('span', null, '今日 ', el('strong', { text: String(st.today_ok || 0) }), ' 成功 / ', el('strong', { text: String(st.today_failed || 0) }), ' 失败'),
@@ -1027,6 +1043,41 @@
       el('p', { class: 't-footnote t-secondary', style: { margin: '0 0 12px' }, text: sessions.length ? ('当前有 ' + sessions.length + ' 个会话：' + sessions.map(function (s) { return s.display_name || s.name; }).join('、')) : '当前还没有会话，先新建一个再复制密钥给调用方。' }),
       el('button', { class: 'btn btn--tinted btn--small', type: 'button', onclick: function () { switchTab('sessions'); } }, icon('sessions'), '打开会话')));
 
+    // 邮箱式接入：SMTP 收信（原生 BetterGI 等只支持 SMTP 发信的工具）
+    var smtpInfo = ov.smtp || {};
+    var smtpHost = location.hostname || '127.0.0.1';
+    var smtpPort = st.smtp_port || 2525;
+    view.appendChild(sectionHead('像邮箱一样接入（SMTP 收信）'));
+    view.appendChild(el('div', { class: 'card' },
+      el('div', { class: 'list-row', style: { padding: '0 0 8px' } },
+        el('div', { class: 'row-label' }, el('span', { class: 't-headline', text: 'SMTP 收信' }), el('small', { text: smtpHost + ':' + smtpPort + ' · AUTH PLAIN / LOGIN · 仅明文' })),
+        smtpInfo.running ? badge('ok', '运行中 · 端口 ' + smtpInfo.port, 'checkCircle') : (smtpInfo.preview ? badge('muted', '预览模式未启动', 'minus') : (smtpInfo.enabled ? badge('bad', '启动失败', 'alert') : badge('muted', '未开启', 'minus')))),
+      smtpInfo.error ? el('div', { class: 'acct-error', text: smtpInfo.error }) : null,
+      smtpInfo.preview ? el('div', { class: 'field-hint', text: '当前是本地 --web 预览，不启动 SMTP 收信端口；安装到飞牛后按「设置」里的开关与端口监听（默认 2525）。' }) : null,
+      !smtpInfo.running && smtpInfo.enabled && !smtpInfo.preview ? el('div', { class: 'field-hint', text: '可在「设置」里换一个端口后保存，立即生效。' }) : null,
+      !smtpInfo.enabled && !smtpInfo.preview ? el('div', { class: 'field-hint', text: 'SMTP 收信端口当前关闭；可在「设置」里打开。' }) : null,
+      el('div', { class: 'field-hint', text: '原生 BetterGI 这类只支持 SMTP 发信的工具不用改代码：把下面几项填进它的邮件通知设置，邮件就会经本网关从 163 / QQ 等账号池发出，自动均衡、冷却与按会话统计和 HTTP API 完全一致。' })));
+    view.appendChild(el('div', { class: 'card', style: { marginTop: '12px' } },
+      el('div', { class: 'kv-list', style: { margin: '0 calc(-1 * var(--space-4))' } },
+        el('ul', { class: 'kv-list' },
+          el('li', null, el('span', { class: 'kv-key', text: '服务器' }), el('div', { class: 'kv-val' }, smtpHost)),
+          el('li', null, el('span', { class: 'kv-key', text: '端口' }), el('div', { class: 'kv-val' }, String(smtpPort), el('small', { text: '不要填 25 / 465 / 587（BetterGI 会按这三个端口强制不加密 / SSL / STARTTLS）；2525 等其它端口由客户端自动协商为明文' }))),
+          el('li', null, el('span', { class: 'kv-key', text: '加密' }), el('div', { class: 'kv-val' }, '不勾选 SSL / STARTTLS（网关只提供明文，请只在局域网或 Tailscale 内使用，不要把端口映射到公网）')),
+          el('li', null, el('span', { class: 'kv-key', text: '用户名' }), el('div', { class: 'kv-val' }, '会话标识（如 bettergi，在「会话」页查看）', el('small', { text: '也支持会话 ID，或 bettergi@任意后缀 的邮箱写法' }))),
+          el('li', null, el('span', { class: 'kv-key', text: '密码' }), el('div', { class: 'kv-val' }, '该会话的专属 mgw_ 密钥（在「会话」页点「复制密钥」）', el('small', { text: '相当于邮箱的「授权码」；轮换或停用会话后旧密钥立即失效' }))),
+          el('li', null, el('span', { class: 'kv-key', text: '发件人' }), el('div', { class: 'kv-val' }, '任意邮箱地址；如果填某个已配置发件账号的邮箱，就固定用该账号发，否则自动均衡', el('small', { text: '真正发出时发件人地址会改写成所选用账号的邮箱，发件人名称保留' })))))));
+    view.appendChild(el('div', { class: 't-footnote t-secondary', style: { margin: '16px 0 8px' }, text: '原生 BetterGI 填法（设置 → 通知 → 邮件通知）：' }));
+    view.appendChild(codeBlock(
+      'SMTP 服务器：' + smtpHost + '\n' +
+      'SMTP 端口：' + smtpPort + '\n' +
+      'SMTP 用户名：bettergi（换成你的会话标识）\n' +
+      'SMTP 密码 / 授权码：mgw_会话密钥（在「会话」页复制）\n' +
+      '发件人邮箱：bettergi@local.test（任意；与某个发件账号邮箱一致则固定用该账号）\n' +
+      '发件人名称：BetterGI\n' +
+      '收件人邮箱：you@qq.com'
+    ));
+    view.appendChild(el('p', { class: 'form-hint' }, '收到的邮件会出现在「记录」页并带「SMTP 收信」标记，计入所属会话的请求 / 成功 / 失败统计；主题、HTML 正文、附件（如 BetterGI 截图）都会保留。'));
+
     // 临时高权限 Key（给 Agent 用）
     renderAgentKeys(view, base);
   }
@@ -1188,11 +1239,16 @@
     }
     var st = d.settings;
     var apiInfo = (state.data.overview && state.data.overview.api) || d.api || {};
+    var smtpInfo = d.smtp || (state.data.overview && state.data.overview.smtp) || {};
 
     var enabledSw = el('button', { class: 'switch', type: 'button', role: 'switch', 'aria-checked': st.api_enabled ? 'true' : 'false', 'aria-label': '开放独立发信 API 端口' });
     enabledSw.addEventListener('click', function () { enabledSw.setAttribute('aria-checked', enabledSw.getAttribute('aria-checked') === 'true' ? 'false' : 'true'); });
     var bindIn = inputEl('s-bind', { value: st.api_bind, placeholder: '0.0.0.0' });
     var portIn = inputEl('s-port', { value: String(st.api_port), inputmode: 'numeric' });
+    var smtpSw = el('button', { class: 'switch', type: 'button', role: 'switch', 'aria-checked': st.smtp_enabled ? 'true' : 'false', 'aria-label': '开放 SMTP 收信端口（邮箱式接入）' });
+    smtpSw.addEventListener('click', function () { smtpSw.setAttribute('aria-checked', smtpSw.getAttribute('aria-checked') === 'true' ? 'false' : 'true'); });
+    var smtpBindIn = inputEl('s-smtp-bind', { value: st.smtp_bind, placeholder: '0.0.0.0' });
+    var smtpPortIn = inputEl('s-smtp-port', { value: String(st.smtp_port), inputmode: 'numeric' });
     var coolIn = inputEl('s-cool', { value: String(st.cooldown_minutes), inputmode: 'numeric' });
     var attemptsIn = inputEl('s-attempts', { value: String(st.max_attempts), inputmode: 'numeric' });
     var urlIn = inputEl('s-url', { value: st.public_url || '', placeholder: '可选，如 http://100.100.10.77:18765' });
@@ -1207,6 +1263,16 @@
         fieldGroup('端口', portIn, '1024 ~ 65535')),
       fieldGroup('对外访问地址（可选）', urlIn, '只用于在「接入」页拼接 curl 示例；不填则自动用当前访问域名 + 端口'),
       el('div', { class: 'field-hint' }, '当前状态：' + (apiInfo.running ? '运行中 ' + apiInfo.bind + ':' + apiInfo.port : (apiInfo.preview ? '本地预览模式未启动（安装到飞牛后生效）' : (apiInfo.enabled ? '启动失败 ' + (apiInfo.error || '') : '已关闭'))) + '。保存后立即生效，无需重启应用。')));
+
+    view.appendChild(sectionHead('SMTP 收信端口（像邮箱一样接入）'));
+    view.appendChild(el('div', { class: 'card' },
+      el('div', { class: 'form-static', style: { padding: '4px 0 12px' } },
+        el('div', { class: 'static-label' }, el('span', { text: '开放 SMTP 收信端口' }), el('small', { text: '给原生 BetterGI 等只支持 SMTP 发信的工具当邮箱用：用户名填会话标识，密码填会话专属 mgw_ 密钥' })),
+        smtpSw),
+      el('div', { class: 'field-row-2' },
+        fieldGroup('监听地址', smtpBindIn, '0.0.0.0 = 局域网/Tailscale 可访问'),
+        fieldGroup('端口', smtpPortIn, '推荐 2525；不要用 25 / 465 / 587')),
+      el('div', { class: 'field-hint' }, '当前状态：' + (smtpInfo.running ? '运行中 ' + smtpInfo.bind + ':' + smtpInfo.port : (smtpInfo.preview ? '本地预览模式未启动（安装到飞牛后生效）' : (smtpInfo.enabled ? '启动失败 ' + (smtpInfo.error || '') : '已关闭'))) + '。仅明文（不提供 SSL / STARTTLS），请只在局域网或 Tailscale 内开放，不要映射到公网；保存后立即生效，无需重启应用。')));
 
     view.appendChild(sectionHead('自动均衡与重试'));
     view.appendChild(el('div', { class: 'card' },
@@ -1223,12 +1289,18 @@
         api_enabled: enabledSw.getAttribute('aria-checked') === 'true',
         api_bind: bindIn.value.trim(),
         api_port: Number(portIn.value),
+        smtp_enabled: smtpSw.getAttribute('aria-checked') === 'true',
+        smtp_bind: smtpBindIn.value.trim(),
+        smtp_port: Number(smtpPortIn.value),
         cooldown_minutes: Number(coolIn.value),
         max_attempts: Number(attemptsIn.value),
         public_url: urlIn.value.trim()
       };
       if (!payload.api_bind) { errBox.textContent = '请填写监听地址'; return; }
       if (!payload.api_port || payload.api_port < 1024 || payload.api_port > 65535) { errBox.textContent = '端口应在 1024 ~ 65535 之间'; return; }
+      if (!payload.smtp_bind) { errBox.textContent = '请填写 SMTP 监听地址'; return; }
+      if (!payload.smtp_port || payload.smtp_port < 1024 || payload.smtp_port > 65535) { errBox.textContent = 'SMTP 端口应在 1024 ~ 65535 之间'; return; }
+      if (payload.api_enabled && payload.smtp_enabled && payload.api_port === payload.smtp_port) { errBox.textContent = 'SMTP 收信端口不能与发信 API 端口相同，请换一个端口（如 2525）'; return; }
       if (payload.cooldown_minutes < 0 || !isFinite(payload.cooldown_minutes)) { errBox.textContent = '失败冷却应为不小于 0 的整数'; return; }
       if (payload.max_attempts < 1 || payload.max_attempts > 20) { errBox.textContent = '最多尝试账号数应在 1 ~ 20 之间'; return; }
       saveBtn.disabled = true;
