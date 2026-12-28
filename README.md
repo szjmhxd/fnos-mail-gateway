@@ -259,6 +259,8 @@ with smtplib.SMTP("100.100.10.77", 2525, timeout=20) as s:
 
 ### 临时高权限 API（`/api/agent/*`，给 Agent 用）
 
+> 完整 Agent 接入手册（给其他对话 / Agent 直接看）：**[docs/agent-api.md](docs/agent-api.md)** —— 含临时 Key 生成与权限范围、全部 `/api/agent/*` 接口字段与示例、`mgw_` 会话密钥、SMTP 收信（BetterGI）用法、错误码与安全限制。
+
 用「接入」页生成的 **`mgk_…` 临时高权限 Key** 鉴权（请求头 `X-API-Key: mgk_…` 或 `Authorization: Bearer mgk_…`）；飞牛统一网关地址与独立 API 端口 `18765` 都可用。完整明文只在生成时返回一次；每次成功鉴权都会累计该 Key 的请求数与最近使用时间。
 
 | 接口 | 需要的权限 | 说明 |
@@ -400,6 +402,7 @@ mail-gateway/
 │   ├── icon_source.svg / .png   # 图标源图（1024×1024 透明底）
 ├── tests/test_core.py           # 49 个 unittest
 ├── docs/screenshots/            # README 界面截图
+├── docs/agent-api.md            # 给 Agent 的接入手册（临时 Key、/api/agent/*、SMTP 收信、示例）
 ├── AGENTS.md                    # 开发约定
 └── LICENSE                      # MIT
 ```
