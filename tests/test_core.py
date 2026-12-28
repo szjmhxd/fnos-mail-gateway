@@ -18,12 +18,16 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from email.message import EmailMessage
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "vendor", "app"))
 
 import mail_gateway as mg  # noqa: E402
 import mail_gateway_web as web  # noqa: E402
+
+# 测试里伪装上游发信会把 smtplib.SMTP 替换成 FakeSMTP；先留住真正的客户端类，供 SMTP 收信测试当客户端用
+REAL_SMTP = smtplib.SMTP
 
 
 class FakeSMTP:
@@ -709,6 +713,9 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertTrue(ov["api"].get("preview"))
             self.assertFalse(ov["api"]["running"])
+            # 预览模式同样不启动 SMTP 收信端口
+            self.assertTrue(ov["smtp"].get("preview"))
+            self.assertFalse(ov["smtp"]["running"])
         finally:
             proc.terminate()
             try:
@@ -1320,6 +1327,332 @@ class SessionTests(BaseCase):
         self.assertEqual(ov["summary"]["sessions"], 2)
         self.assertEqual(ov["summary"]["sessions_enabled"], 2)
         self.assertEqual(len(ov["sessions"]), 2)
+
+
+def build_smtp_mail(subject="测试主题", html="<p>你好 <b>BetterGI</b></p>", text="你好 BetterGI",
+                    from_addr="bettergi@local.test", from_name="原神小助手", attachment=b"\xff\xd8\xff\xe0demo-jpeg-bytes",
+                    to="owner@qq.com"):
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = f"{from_name} <{from_addr}>" if from_name else from_addr
+    msg["To"] = to
+    if text:
+        msg.set_content(text)
+    if html:
+        msg.add_alternative(html, subtype="html")
+    if attachment:
+        msg.add_attachment(attachment, maintype="image", subtype="jpeg", filename="screenshot.jpg")
+    return msg
+
+
+class SmtpInboundTests(unittest.TestCase):
+    """「邮箱式」SMTP 收信（原生 BetterGI 等只支持 SMTP 发信的工具直接填本服务当邮箱用）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.data_dir = self.tmp.name
+        FakeSMTP.sent = []
+        FakeSMTP.fail_hosts = {}
+        FakeSMTP.bad_auth = set()
+        self._orig_ssl = mg.smtplib.SMTP_SSL
+        self._orig_smtp = mg.smtplib.SMTP
+        mg.smtplib.SMTP_SSL = FakeSMTP
+        mg.smtplib.SMTP = FakeSMTP
+        self.log = mg.Logger("", echo=False)
+        self.gw = mg.Gateway(self.data_dir, self.log)
+        self.smtp_port = free_port()
+        self.gw.settings.update({"SMTP_ENABLED": "1", "SMTP_BIND": "127.0.0.1", "SMTP_PORT": str(self.smtp_port)})
+        self.servers = web.start_servers(self.gw, self.log, bind_sockets=False, api_tcp=False, smtp_tcp=True, tcp=False)
+        self.assertTrue(self.gw.smtp_status["running"], self.gw.smtp_status)
+        self.assertEqual(self.gw.smtp_status["port"], self.smtp_port)
+
+    def tearDown(self):
+        self.servers.shutdown_all()
+        mg.smtplib.SMTP_SSL = self._orig_ssl
+        mg.smtplib.SMTP = self._orig_smtp
+        self.tmp.cleanup()
+
+    def add_account(self, name="163 主号", email="a@163.com", **kw):
+        payload = {"name": name, "email": email, "smtp_host": "smtp." + email.split("@")[1], "password": "code"}
+        payload.update(kw)
+        return self.gw.add_account(payload)
+
+    def raw_session(self):
+        sock = socket.create_connection(("127.0.0.1", self.smtp_port), timeout=5)
+        rfile = sock.makefile("rb")
+
+        def read():
+            line = rfile.readline().decode("utf-8", "replace").rstrip("\r\n")
+            return line
+
+        def send(line):
+            sock.sendall((line + "\r\n").encode("utf-8"))
+
+        return sock, read, send
+
+    def test_settings_defaults_validation_and_conflict(self):
+        view = self.gw.settings_view()
+        self.assertTrue(view["smtp_enabled"])
+        self.assertEqual(view["smtp_bind"], "127.0.0.1")
+        self.assertEqual(view["smtp_port"], self.smtp_port)
+        # 未配置时的默认值：2525 / 0.0.0.0
+        self.assertEqual(mg.SETTINGS_DEFAULTS["SMTP_PORT"], "2525")
+        self.assertEqual(mg.SETTINGS_DEFAULTS["SMTP_BIND"], "0.0.0.0")
+        self.assertEqual(mg.DEFAULT_SMTP_IN_PORT, 2525)
+        saved = self.gw.save_settings({"smtp_port": 2526, "smtp_bind": "0.0.0.0"})
+        self.assertEqual(saved["smtp_port"], 2526)
+        with self.assertRaises(mg.GatewayError) as ctx:
+            self.gw.save_settings({"smtp_port": 80})
+        self.assertEqual(ctx.exception.status, 400)
+        with self.assertRaises(mg.GatewayError):
+            self.gw.save_settings({"smtp_bind": "bad host!"})
+        # 与发信 API 端口冲突：两者都启用且端口相同 → 400
+        with self.assertRaises(mg.GatewayError) as ctx:
+            self.gw.save_settings({"api_port": 2526})
+        self.assertEqual(ctx.exception.code, "bad_request")
+        self.assertIn("SMTP", ctx.exception.message)
+        # SMTP 关掉后不冲突
+        saved = self.gw.save_settings({"smtp_enabled": False, "api_port": 2526})
+        self.assertFalse(saved["smtp_enabled"])
+        # 写回 env 文件里也有 SMTP 配置项
+        with open(os.path.join(self.data_dir, "mail-gateway.env"), "r", encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn("SMTP_ENABLED=0", text)
+        self.assertIn("SMTP_PORT=2526", text)
+        self.assertIn("SMTP_BIND=0.0.0.0", text)
+
+    def test_authenticate_smtp_variants(self):
+        sess = self.gw.create_session({"name": "bettergi", "display_name": "BetterGI"})
+        key = sess["key"]
+        self.assertEqual(self.gw.authenticate_smtp("bettergi", key)["session"]["id"], sess["id"])
+        self.assertEqual(self.gw.authenticate_smtp("BetterGI", key)["session"]["id"], sess["id"])
+        self.assertEqual(self.gw.authenticate_smtp(sess["id"], key)["session"]["id"], sess["id"])
+        self.assertEqual(self.gw.authenticate_smtp("bettergi@mgw.local", key)["session"]["id"], sess["id"])
+        self.assertEqual(self.gw.authenticate_smtp("", key)["session"]["id"], sess["id"])
+        # 用户名位置直接填密钥 / 用户名与密码填反
+        self.assertEqual(self.gw.authenticate_smtp(key, "")["session"]["id"], sess["id"])
+        self.assertEqual(self.gw.authenticate_smtp(key, "bettergi")["session"]["id"], sess["id"])
+        # 用户名不匹配 / 密码错 / 空
+        self.assertIsNone(self.gw.authenticate_smtp("other", key))
+        self.assertIsNone(self.gw.authenticate_smtp("bettergi", "mgw_wrong"))
+        self.assertIsNone(self.gw.authenticate_smtp("bettergi", "code"))
+        self.assertIsNone(self.gw.authenticate_smtp("", ""))
+        # 临时高权限 mgk_ 不能当 SMTP 密码
+        ak = self.gw.create_agent_key({"name": "agent", "ttl_minutes": 30})
+        self.assertIsNone(self.gw.authenticate_smtp("bettergi", ak["key"]))
+        # 停用会话 → 拒绝；轮换后旧密钥失效、新密钥可用
+        self.gw.update_session(sess["id"], {"enabled": False})
+        self.assertIsNone(self.gw.authenticate_smtp("bettergi", key))
+        self.gw.update_session(sess["id"], {"enabled": True})
+        self.assertIsNotNone(self.gw.authenticate_smtp("bettergi", key))
+        rotated = self.gw.rotate_session_key(sess["id"])
+        self.assertIsNone(self.gw.authenticate_smtp("bettergi", key))
+        self.assertIsNotNone(self.gw.authenticate_smtp("bettergi", rotated["key"]))
+
+    def test_protocol_ehlo_auth_login_and_errors(self):
+        sess = self.gw.create_session({"name": "bettergi", "display_name": "BetterGI"})
+        key = sess["key"]
+        # EHLO：通告 AUTH PLAIN LOGIN / SIZE / 8BITMIME，不通告 STARTTLS（BetterGI 才会明文继续）
+        sock, read, send = self.raw_session()
+        try:
+            self.assertTrue(read().startswith("220 "))
+            send("EHLO bettergi.local")
+            lines = []
+            while True:
+                line = read()
+                lines.append(line)
+                if line.startswith("250 "):
+                    break
+            joined = "\n".join(lines)
+            self.assertIn("250-AUTH PLAIN LOGIN", joined)
+            self.assertIn("250-SIZE ", joined)
+            self.assertIn("250-8BITMIME", joined)
+            self.assertNotIn("STARTTLS", joined)
+            # STARTTLS 明确不支持
+            send("STARTTLS")
+            self.assertTrue(read().startswith("502 "))
+            # 未认证不能 MAIL FROM
+            send("MAIL FROM:<bettergi@local.test>")
+            self.assertTrue(read().startswith("530 "))
+            # AUTH LOGIN 两步挑战
+            send("AUTH LOGIN")
+            self.assertEqual(read(), "334 VXNlcm5hbWU6")
+            send(base64.b64encode(b"bettergi").decode())
+            self.assertEqual(read(), "334 UGFzc3dvcmQ6")
+            send(base64.b64encode(key.encode()).decode())
+            self.assertTrue(read().startswith("235 "))
+            # 已认证后再 AUTH → 503
+            send("AUTH PLAIN " + base64.b64encode(b"\x00bettergi\x00" + key.encode()).decode())
+            self.assertTrue(read().startswith("503 "))
+            # RCPT 地址非法 → 550
+            send("MAIL FROM:<bettergi@local.test>")
+            self.assertTrue(read().startswith("250 "))
+            send("RCPT TO:<not-an-email>")
+            self.assertTrue(read().startswith("550 "))
+            send("RCPT TO:<owner@qq.com>")
+            self.assertTrue(read().startswith("250 "))
+            send("QUIT")
+            self.assertTrue(read().startswith("221 "))
+        finally:
+            sock.close()
+
+        # smtplib：错误密码 / 未知用户 / 停用会话 → 535
+        def try_login(user, pwd):
+            with REAL_SMTP("127.0.0.1", self.smtp_port, timeout=5) as s:
+                s.ehlo("bettergi.local")
+                s.login(user, pwd)
+
+        with self.assertRaises(smtplib.SMTPAuthenticationError) as ctx:
+            try_login("bettergi", "mgw_wrong_password_value")
+        self.assertEqual(ctx.exception.smtp_code, 535)
+        with self.assertRaises(smtplib.SMTPAuthenticationError):
+            try_login("someone-else", key)
+        self.gw.update_session(sess["id"], {"enabled": False})
+        with self.assertRaises(smtplib.SMTPAuthenticationError):
+            try_login("bettergi", key)
+        self.gw.update_session(sess["id"], {"enabled": True})
+        try_login("bettergi", key)
+
+        # 未认证直接 sendmail → MAIL FROM 被拒 530
+        with REAL_SMTP("127.0.0.1", self.smtp_port, timeout=5) as s:
+            s.ehlo("bettergi.local")
+            with self.assertRaises(smtplib.SMTPSenderRefused) as ctx:
+                s.sendmail("bettergi@local.test", ["owner@qq.com"], build_smtp_mail().as_bytes())
+            self.assertEqual(ctx.exception.smtp_code, 530)
+
+    def test_delivery_auto_balance_fixed_and_stats(self):
+        self.add_account("163 主号", "a@163.com", daily_limit=0)
+        self.add_account("139 备用", "b@139.com", daily_limit=0)
+        sess = self.gw.create_session({"name": "bettergi", "display_name": "BetterGI"})
+        key = sess["key"]
+
+        def deliver(msg, user="bettergi", pwd=None, from_addr=None, to_addrs=None):
+            with REAL_SMTP("127.0.0.1", self.smtp_port, timeout=10) as s:
+                s.ehlo("bettergi.local")
+                s.login(user, key if pwd is None else pwd)
+                return s.sendmail(from_addr or "bettergi@local.test", to_addrs or ["owner@qq.com"], msg.as_bytes())
+
+        # 1) 自动均衡：两封交替走 a / b；HTML + 附件（BetterGI 的截图）都要转发出去
+        mail = build_smtp_mail()
+        deliver(mail)
+        deliver(build_smtp_mail(subject="第二封", attachment=None))
+        self.assertEqual([x["host"] for x in FakeSMTP.sent], ["smtp.163.com", "smtp.139.com"])
+        sent0 = FakeSMTP.sent[0]
+        self.assertEqual(sent0["from"], "a@163.com")
+        self.assertEqual(sent0["to"], ["owner@qq.com"])
+        fwd = sent0["msg"]
+        self.assertEqual(fwd["Subject"], "测试主题")
+        self.assertIn("a@163.com", fwd["From"])
+        self.assertIn("原神小助手", fwd["From"])
+        self.assertEqual(fwd["To"], "owner@qq.com")
+        html_body = fwd.get_body(preferencelist=("html",)).get_content()
+        self.assertIn("BetterGI", html_body)
+        self.assertIn("你好 BetterGI", fwd.get_body(preferencelist=("plain",)).get_content())
+        atts = list(fwd.iter_attachments())
+        self.assertEqual([a.get_filename() for a in atts], ["screenshot.jpg"])
+        self.assertEqual(atts[0].get_content(), b"\xff\xd8\xff\xe0demo-jpeg-bytes")
+
+        # 2) From 正好是已配置账号邮箱 → 指定该账号（即使自动轮询下一轮是 a）
+        deliver(build_smtp_mail(subject="指定账号", from_addr="b@139.com", from_name="备用"), from_addr="b@139.com")
+        self.assertEqual(FakeSMTP.sent[-1]["host"], "smtp.139.com")
+        rec_fixed = self.gw.list_history(limit=1)[0]
+        self.assertEqual((rec_fixed["mode"], rec_fixed["account_email"]), ("fixed", "b@139.com"))
+        self.assertEqual(rec_fixed["source"], "smtp")
+
+        # 3) 记录与统计归到会话
+        logs = self.gw.list_history(session=sess["id"])
+        self.assertEqual(len(logs), 3)
+        self.assertTrue(all(r["source"] == "smtp" and r["session"]["id"] == sess["id"] and r["api_key"]["id"] == sess["key_id"] for r in logs))
+        self.assertEqual({r["mode"] for r in logs}, {"auto", "fixed"})
+        st = self.gw.list_sessions()[0]["stats"]
+        self.assertEqual((st["requests"], st["ok"], st["failed"], st["today_ok"], st["today_failed"]), (3, 3, 0, 3, 0))
+        # 按会话筛选也能筛到
+        self.assertEqual(len(self.gw.list_history(session="bettergi")), 3)
+
+        # 4) 上游发信失败 → SMTP 返回 4xx，会话记失败并留记录
+        FakeSMTP.bad_auth = {"a@163.com", "b@139.com"}
+        with self.assertRaises(smtplib.SMTPDataError) as ctx:
+            deliver(build_smtp_mail(subject="会失败"))
+        self.assertTrue(400 <= ctx.exception.smtp_code < 500, ctx.exception)
+        st = self.gw.list_sessions()[0]["stats"]
+        self.assertEqual((st["requests"], st["ok"], st["failed"], st["today_failed"]), (4, 3, 1, 1))
+        rec = self.gw.list_history(limit=1)[0]
+        self.assertFalse(rec["ok"])
+        self.assertEqual(rec["source"], "smtp")
+        self.assertEqual(rec["session"]["name"], "bettergi")
+
+        # 5) 没有任何正文的邮件 → 554 永久失败
+        FakeSMTP.bad_auth = set()
+        empty = EmailMessage()
+        empty["Subject"] = "空邮件"
+        empty["From"] = "bettergi@local.test"
+        empty["To"] = "owner@qq.com"
+        raw_empty = b"Subject: Empty\r\nFrom: bettergi@local.test\r\nTo: owner@qq.com\r\n\r\n"
+        with REAL_SMTP("127.0.0.1", self.smtp_port, timeout=5) as s:
+            s.ehlo("bettergi.local")
+            s.login("bettergi", key)
+            with self.assertRaises(smtplib.SMTPDataError) as ctx:
+                s.sendmail("bettergi@local.test", ["owner@qq.com"], raw_empty)
+            self.assertEqual(ctx.exception.smtp_code, 554)
+        self.assertEqual(len(self.gw.list_history(limit=10)), 4)  # 554 不产生发送记录
+
+    def test_listener_hot_restart_disable_and_overview(self):
+        ov = self.gw.overview()
+        self.assertTrue(ov["smtp"]["running"])
+        self.assertEqual(ov["smtp"]["port"], self.smtp_port)
+        self.assertTrue(ov["smtp"]["enabled"])
+
+        # 改端口 → 热重启：新端口能连上并收到 220，旧端口关闭
+        p2 = free_port()
+        self.gw.save_settings({"smtp_port": p2})
+        self.assertEqual(self.gw.smtp_status["port"], p2)
+        with REAL_SMTP("127.0.0.1", p2, timeout=5) as s:
+            self.assertEqual(s.noop()[0], 250)
+        with self.assertRaises(Exception):
+            socket.create_connection(("127.0.0.1", self.smtp_port), timeout=1).close()
+
+        # 关闭开关 → 停止监听，状态明确为未开启
+        self.gw.save_settings({"smtp_enabled": False})
+        self.assertFalse(self.gw.smtp_status["running"])
+        self.assertFalse(self.gw.smtp_status["enabled"])
+        with self.assertRaises(Exception):
+            socket.create_connection(("127.0.0.1", p2), timeout=1).close()
+
+        # 再打开 → 恢复监听
+        self.gw.save_settings({"smtp_enabled": True, "smtp_port": p2})
+        self.assertTrue(self.gw.smtp_status["running"])
+        with REAL_SMTP("127.0.0.1", p2, timeout=5) as s:
+            self.assertEqual(s.noop()[0], 250)
+
+    def test_admin_settings_payload_includes_smtp(self):
+        self.gw.settings.update({"API_ENABLED": "0"})
+        admin_srv = web._TCPServer(("127.0.0.1", 0), web.make_handler(self.gw, self.log, admin=True))
+        port = admin_srv.server_address[1]
+        threading.Thread(target=admin_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        def req(method, path, body=None):
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, method=method,
+                                             headers={"Content-Type": "application/json"} if data is not None else {})
+            with opener.open(request, timeout=5) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        try:
+            body = req("GET", "/api/settings")
+            self.assertEqual(body["settings"]["smtp_port"], self.smtp_port)
+            self.assertTrue(body["smtp"]["running"])
+            new_port = free_port()
+            body = req("POST", "/api/settings", {"smtp_port": new_port})
+            self.assertEqual(body["settings"]["smtp_port"], new_port)
+            self.assertEqual(body["smtp"]["port"], new_port)
+            self.assertTrue(body["smtp"]["running"])
+            ov = req("GET", "/api/overview")
+            self.assertEqual(ov["smtp"]["port"], new_port)
+            self.assertTrue(ov["smtp"]["running"])
+        finally:
+            admin_srv.shutdown()
+            admin_srv.server_close()
 
 
 if __name__ == "__main__":

@@ -41,6 +41,8 @@ APP_NAME = "mail-gateway"
 APP_VERSION = "1.2.0"
 DEFAULT_API_PORT = 18765
 DEFAULT_API_BIND = "0.0.0.0"
+DEFAULT_SMTP_IN_PORT = 2525
+DEFAULT_SMTP_IN_BIND = "0.0.0.0"
 DEFAULT_COOLDOWN_MINUTES = 5
 DEFAULT_MAX_ATTEMPTS = 3
 SMTP_TIMEOUT = 20
@@ -57,6 +59,9 @@ SETTINGS_ORDER = [
     ("API_ENABLED", "1", "是否开放独立 TCP 发信 API 端口（1 开 / 0 关；关闭后仍可经飞牛统一网关使用管理界面）"),
     ("API_BIND", DEFAULT_API_BIND, "发信 API 监听地址（0.0.0.0 = 所有网卡；127.0.0.1 = 仅本机）"),
     ("API_PORT", str(DEFAULT_API_PORT), "发信 API 监听端口"),
+    ("SMTP_ENABLED", "1", "是否开放「邮箱式」SMTP 收信端口（1 开 / 0 关）：供原生 BetterGI 等只支持 SMTP 发信的工具填写"),
+    ("SMTP_BIND", DEFAULT_SMTP_IN_BIND, "SMTP 收信端口监听地址（0.0.0.0 = 所有网卡；127.0.0.1 = 仅本机）"),
+    ("SMTP_PORT", str(DEFAULT_SMTP_IN_PORT), "SMTP 收信端口（勿用 25/465/587：BetterGI 会按这三个端口强制不加密/SSL/STARTTLS；推荐 2525，其它端口由客户端自动协商为明文）"),
     ("COOLDOWN_MINUTES", str(DEFAULT_COOLDOWN_MINUTES), "账号发送失败后的冷却时长（分钟），冷却期内自动模式不再选它"),
     ("MAX_ATTEMPTS", str(DEFAULT_MAX_ATTEMPTS), "自动模式下单次请求最多尝试几个账号（失败自动换下一个）"),
     ("PUBLIC_URL", "", "可选的对外访问地址（仅用于界面展示 curl 示例，例如 http://100.100.10.77:18765）"),
@@ -73,8 +78,8 @@ AGENT_SCOPES = [
     ("keys:read", "查看旧版调用密钥", "查看旧版 mgw_ 调用密钥列表与统计（不含明文；新接入请用会话密钥）"),
     ("keys:write", "管理旧版调用密钥", "创建、启停、删除旧版 mgw_ 调用密钥（明文只在创建时返回一次）"),
     ("logs:read", "查看发送记录", "查看发送历史（可按会话筛选）、失败原因、统计与今日用量"),
-    ("settings:read", "查看网关设置", "查看 API 端口、失败冷却、重试次数、对外地址等设置"),
-    ("settings:write", "修改网关设置", "修改 API 端口、失败冷却、重试次数、对外地址等设置（立即生效）"),
+    ("settings:read", "查看网关设置", "查看 API 端口、SMTP 收信端口、失败冷却、重试次数、对外地址等设置"),
+    ("settings:write", "修改网关设置", "修改 API 端口、SMTP 收信端口、失败冷却、重试次数、对外地址等设置（立即生效）"),
 ]
 AGENT_SCOPE_IDS = [sid for sid, _name, _desc in AGENT_SCOPES]
 AGENT_SCOPE_NAMES = {sid: name for sid, name, _desc in AGENT_SCOPES}
@@ -364,6 +369,10 @@ class Gateway:
                            "bind": self.settings.get("API_BIND", DEFAULT_API_BIND) or DEFAULT_API_BIND,
                            "port": self.settings.int("API_PORT", DEFAULT_API_PORT) or DEFAULT_API_PORT,
                            "error": ""}
+        self.smtp_status = {"running": False, "enabled": self.settings.bool("SMTP_ENABLED", True),
+                            "bind": self.settings.get("SMTP_BIND", DEFAULT_SMTP_IN_BIND) or DEFAULT_SMTP_IN_BIND,
+                            "port": self.settings.int("SMTP_PORT", DEFAULT_SMTP_IN_PORT) or DEFAULT_SMTP_IN_PORT,
+                            "error": ""}
         self._roll_day()
 
     # ------------------------- 持久化 -------------------------
@@ -782,6 +791,48 @@ class Gateway:
             for rec in self._keys:
                 if rec.get("enabled", True) and hmac_compare(digest, rec.get("hash", "")):
                     return rec
+        return None
+
+    # ------------------------- SMTP 收信（邮箱式接入：用户名=会话标识，密码=会话密钥） -------------------------
+    def authenticate_smtp(self, username: str, password: str) -> dict | None:
+        """校验 SMTP 收信 AUTH：密码必须是某个启用会话的专属 mgw_ 密钥。
+
+        - 用户名填会话标识（bettergi）、会话 ID（c_xxxxxxxx），或形如 bettergi@任意后缀 的邮箱地址
+          （取 @ 前部分匹配会话标识）；用户名也可以直接填密钥本身（等价于只校验密码）。
+        - 返回 {"key": 调用密钥记录, "session": 会话记录}；不匹配 / 已停用 / 已轮换一律返回 None。
+        """
+        user = (username or "").strip()
+        secret = (password or "").strip()
+        if not secret and not user:
+            return None
+        # 兼容：用户名位置直接填了密钥（或把密钥与用户名填反）——只要用户名以 mgw_ 开头就按密钥处理
+        if user.startswith("mgw_") and not secret.startswith("mgw_"):
+            user, secret = secret, user
+        if not secret:
+            return None
+        key_rec = self.verify_key(secret)
+        if key_rec is None:
+            return None
+        with self._lock:
+            sess = next((s for s in self._sessions if s.get("key_id") == key_rec["id"]), None)
+        if sess is None or not sess.get("enabled", True):
+            return None
+        if user:
+            cand = user.split("@", 1)[0] if "@" in user else user
+            allowed = {str(sess.get("name", "")).lower(), str(sess.get("id", "")).lower()}
+            if cand.lower() not in allowed:
+                return None
+        return {"key": key_rec, "session": dict(sess)}
+
+    def account_by_email(self, address: str) -> dict | None:
+        """按邮箱地址查找已启用的发件账号（SMTP 收信时用于判断是否按「指定邮箱」发送）。"""
+        low = (address or "").strip().lower()
+        if not low or "@" not in low:
+            return None
+        with self._lock:
+            for acc in self._accounts:
+                if acc.get("enabled", True) and acc.get("email", "").lower() == low:
+                    return dict(acc)
         return None
 
     # ------------------------- 会话（接入方，每个会话一个专属 mgw_ 密钥） -------------------------
@@ -1602,6 +1653,9 @@ class Gateway:
             "api_enabled": self.settings.bool("API_ENABLED", True),
             "api_bind": self.settings.get("API_BIND", DEFAULT_API_BIND) or DEFAULT_API_BIND,
             "api_port": self.settings.int("API_PORT", DEFAULT_API_PORT) or DEFAULT_API_PORT,
+            "smtp_enabled": self.settings.bool("SMTP_ENABLED", True),
+            "smtp_bind": self.settings.get("SMTP_BIND", DEFAULT_SMTP_IN_BIND) or DEFAULT_SMTP_IN_BIND,
+            "smtp_port": self.settings.int("SMTP_PORT", DEFAULT_SMTP_IN_PORT) or DEFAULT_SMTP_IN_PORT,
             "cooldown_minutes": self.settings.int("COOLDOWN_MINUTES", DEFAULT_COOLDOWN_MINUTES),
             "max_attempts": self.settings.int("MAX_ATTEMPTS", DEFAULT_MAX_ATTEMPTS),
             "public_url": self.settings.get("PUBLIC_URL", ""),
@@ -1621,6 +1675,26 @@ class Gateway:
         if "api_port" in payload:
             port = _as_int(payload.get("api_port"), "API 端口", 1024, 65535)
             updates["API_PORT"] = str(port)
+        if "smtp_enabled" in payload:
+            updates["SMTP_ENABLED"] = "1" if _as_bool(payload.get("smtp_enabled"), True) else "0"
+        if "smtp_bind" in payload:
+            smtp_bind = _short_text(payload.get("smtp_bind", ""), "SMTP 监听地址", 64) or DEFAULT_SMTP_IN_BIND
+            if not re.match(r"^[A-Za-z0-9\.\:\-]+$", smtp_bind):
+                raise GatewayError(400, "bad_request", "SMTP 监听地址格式不正确（如 0.0.0.0 或 127.0.0.1）")
+            updates["SMTP_BIND"] = smtp_bind
+        if "smtp_port" in payload:
+            smtp_port = _as_int(payload.get("smtp_port"), "SMTP 收信端口", 1024, 65535)
+            updates["SMTP_PORT"] = str(smtp_port)
+        # 合并后的发信 API 端口与 SMTP 收信端口不能冲突（同一地址族且端口相同会有一个起不来）
+        merged = dict(self.settings._values)
+        merged.update(updates)
+        if str(merged.get("API_ENABLED", "1")) in ("1", "true", "True") and str(merged.get("SMTP_ENABLED", "1")) in ("1", "true", "True"):
+            api_bind = merged.get("API_BIND", DEFAULT_API_BIND) or DEFAULT_API_BIND
+            smtp_bind = merged.get("SMTP_BIND", DEFAULT_SMTP_IN_BIND) or DEFAULT_SMTP_IN_BIND
+            api_port = str(merged.get("API_PORT", DEFAULT_API_PORT))
+            smtp_port = str(merged.get("SMTP_PORT", DEFAULT_SMTP_IN_PORT))
+            if api_port == smtp_port and (api_bind == smtp_bind or "0.0.0.0" in (api_bind, smtp_bind)):
+                raise GatewayError(400, "bad_request", f"SMTP 收信端口不能与发信 API 端口相同（都是 {api_port}），请换一个端口（如 2525）")
         if "cooldown_minutes" in payload:
             updates["COOLDOWN_MINUTES"] = str(_as_int(payload.get("cooldown_minutes"), "失败冷却时长", 0, 1440))
         if "max_attempts" in payload:
@@ -1644,6 +1718,9 @@ class Gateway:
             api_status = dict(self.api_status)
             if self.settings.bool("API_ENABLED", True) and not api_status.get("preview"):
                 api_status["enabled"] = True
+            smtp_status = dict(self.smtp_status)
+            if self.settings.bool("SMTP_ENABLED", True) and not smtp_status.get("preview"):
+                smtp_status["enabled"] = True
             return {
                 "ok": True,
                 "app": APP_NAME,
@@ -1655,6 +1732,7 @@ class Gateway:
                     "hostname": socket.gethostname(),
                 },
                 "api": api_status,
+                "smtp": smtp_status,
                 "summary": {
                     "accounts_total": len(accounts),
                     "accounts_enabled": len(enabled),
@@ -1737,7 +1815,7 @@ def main(argv=None) -> int:
             servers = web.start_servers(gw, log, host=args.web_host, port=args.web_port, bind_sockets=False,
                                         api_tcp=False, tcp=True)
         else:
-            servers = web.start_servers(gw, log, bind_sockets=True, api_tcp=True, tcp=False)
+            servers = web.start_servers(gw, log, bind_sockets=True, api_tcp=True, smtp_tcp=True, tcp=False)
     except Exception as exc:  # noqa: BLE001
         log(f"启动服务失败：{exc}\n{traceback.format_exc()}", "ERROR")
         return 1

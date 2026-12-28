@@ -78,7 +78,7 @@ start_app() {
   fi
   if [ ! -f "${ENV_FILE}" ]; then
     # 兜底：正常情况下 install_callback 已生成默认配置
-    printf '# 邮件网关配置文件（详见 README），推荐在管理界面「设置」里在线修改\nAPI_ENABLED=1\nAPI_BIND=0.0.0.0\nAPI_PORT=18765\nCOOLDOWN_MINUTES=5\nMAX_ATTEMPTS=3\nPUBLIC_URL=\n' > "${ENV_FILE}" 2>/dev/null || true
+    printf '# 邮件网关配置文件（详见 README），推荐在管理界面「设置」里在线修改\nAPI_ENABLED=1\nAPI_BIND=0.0.0.0\nAPI_PORT=18765\nSMTP_ENABLED=1\nSMTP_BIND=0.0.0.0\nSMTP_PORT=2525\nCOOLDOWN_MINUTES=5\nMAX_ATTEMPTS=3\nPUBLIC_URL=\n' > "${ENV_FILE}" 2>/dev/null || true
     chmod 600 "${ENV_FILE}" 2>/dev/null || true
   fi
   log "starting ${SCRIPT} with ${py} as $(id -un 2>/dev/null || echo '?') (uid $(id -u)), gateway ${GATEWAY_PREFIX}, sockets: ${SOCKET_PATHS}"
@@ -89,7 +89,8 @@ start_app() {
     mkdir -p "$(dirname "${s}")" 2>/dev/null
     rm -f "${s}" 2>/dev/null
   done
-  # 守护进程：监听飞牛统一网关 unix socket，并按设置（默认开启 18765，API_ENABLED=0 可关闭）监听独立发信 API 端口
+  # 守护进程：监听飞牛统一网关 unix socket，并按设置监听独立发信 API 端口（默认 18765，API_ENABLED=0 可关闭）
+  # 与「邮箱式」SMTP 收信端口（默认 2525，SMTP_ENABLED=0 可关闭，用户名=会话标识、密码=会话专属 mgw_ 密钥）
   # MAIL_GATEWAY_BASE_PATH：统一网关子路径前缀，服务端据此给 index.html 注入 <base href="/app/mail-gateway/">，
   # 即使网关把前缀剥掉、或无尾斜杠打开（/app/mail-gateway），相对路径的 app.css / app.js / favicon.svg 也能正确加载
   MAIL_GATEWAY_DATA_DIR="${DATA_DIR}" \

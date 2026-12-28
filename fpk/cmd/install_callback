@@ -16,12 +16,18 @@ if [ ! -f "${ENV_FILE}" ]; then
   cat > "${ENV_FILE}" <<'EOF'
 # 邮件网关（mail-gateway）配置文件
 # 推荐直接打开管理界面，在「设置」里在线修改（保存后立即生效并写回本文件）；手动编辑本文件后需在应用中心重启本应用。
-# 账号授权码、调用密钥、统计与发送历史保存在同目录的 accounts.json / api-keys.json / stats.json / history.jsonl（权限 600，首次保存账号时自动生成）。
+# 账号授权码、调用密钥、会话、统计与发送历史保存在同目录的 accounts.json / api-keys.json / sessions.json / stats.json / history.jsonl（权限 600，首次保存账号时自动生成）。
 
 # 独立发信 API 端口：1=开放（默认 0.0.0.0:18765，需 X-API-Key），0=关闭（关闭后仍可经飞牛统一网关调用 /api/v1/send）
 API_ENABLED=1
 API_BIND=0.0.0.0
 API_PORT=18765
+
+# 「邮箱式」SMTP 收信端口（给原生 BetterGI 等只支持 SMTP 发信的工具）：1=开放（默认 0.0.0.0:2525），0=关闭
+# 用户名填会话标识（如 bettergi），密码填该会话专属的 mgw_ 密钥；仅明文，请只在局域网 / Tailscale 内开放
+SMTP_ENABLED=1
+SMTP_BIND=0.0.0.0
+SMTP_PORT=2525
 
 # 自动均衡模式下，账号发送失败后的冷却时长（分钟），0=不冷却
 COOLDOWN_MINUTES=5

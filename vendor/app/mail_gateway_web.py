@@ -33,11 +33,14 @@ from mail_gateway import (
     APP_VERSION,
     DEFAULT_API_BIND,
     DEFAULT_API_PORT,
+    DEFAULT_SMTP_IN_BIND,
+    DEFAULT_SMTP_IN_PORT,
     GatewayError,
     Logger,
     agent_scopes_payload,
     fmt_time,
 )
+from mail_gateway_smtp import SmtpListener
 
 PREFIXES = ("/app/mail-gateway",)
 MAX_BODY_BYTES = 16 * 1024 * 1024
@@ -329,7 +332,7 @@ def make_handler(gw, log, admin: bool):
                 session = (qs.get("session") or [""])[0]
                 return self._json(200, {"ok": True, "logs": gw.list_history(limit=limit, account=account, status=status, session=session)})
             if path == "/api/settings":
-                return self._json(200, {"ok": True, "settings": gw.settings_view(), "api": gw.api_status})
+                return self._json(200, {"ok": True, "settings": gw.settings_view(), "api": gw.api_status, "smtp": gw.smtp_status})
             return self._json(404, {"ok": False, "code": "not_found", "error": "not found"})
 
         def _stats_payload(self):
@@ -405,7 +408,7 @@ def make_handler(gw, log, admin: bool):
 
             if path == "/api/settings" and method == "POST":
                 saved = gw.save_settings(body)
-                res = {"ok": True, "settings": saved, "api": gw.api_status}
+                res = {"ok": True, "settings": saved, "api": gw.api_status, "smtp": gw.smtp_status}
                 if saved.get("api_enabled"):
                     res["api"] = gw.api_status
                 return self._json(200, res)
@@ -550,11 +553,11 @@ def make_handler(gw, log, admin: bool):
             if sub == "settings":
                 if method == "GET":
                     self._agent_auth("settings:read")
-                    return self._json(200, {"ok": True, "settings": gw.settings_view(), "api": gw.api_status})
+                    return self._json(200, {"ok": True, "settings": gw.settings_view(), "api": gw.api_status, "smtp": gw.smtp_status})
                 if method in ("POST", "PUT"):
                     self._agent_auth("settings:write")
                     saved = gw.save_settings(body)
-                    return self._json(200, {"ok": True, "settings": saved, "api": gw.api_status})
+                    return self._json(200, {"ok": True, "settings": saved, "api": gw.api_status, "smtp": gw.smtp_status})
 
             return self._json(404, {"ok": False, "code": "not_found", "error": "not found"})
 
@@ -663,6 +666,7 @@ class WebServers:
         self.tcp = []
         self.unix = []  # [(server, path)]
         self.api_listener = None
+        self.smtp_listener = None
         self._closed = False
 
     def shutdown_all(self):
@@ -691,12 +695,18 @@ class WebServers:
                 self.api_listener.stop()
             except Exception:  # noqa: BLE001
                 pass
+        if self.smtp_listener is not None:
+            try:
+                self.smtp_listener.stop()
+            except Exception:  # noqa: BLE001
+                pass
 
 
-def start_servers(gw, log, host=None, port=None, bind_sockets=True, api_tcp=True, tcp=False):
+def start_servers(gw, log, host=None, port=None, bind_sockets=True, api_tcp=True, smtp_tcp=False, tcp=False):
     """启动服务：
     - bind_sockets=True：监听 TRIM_APPDEST / TRIM_PKGVAR 下的 app.sock（飞牛统一网关）。
     - api_tcp=True：按设置启动独立发信 API 端口（默认 18765，需要 API Key）。
+    - smtp_tcp=True：按设置启动「邮箱式」SMTP 收信端口（默认 2525，AUTH 会话密钥；守护进程模式开启）。
     - tcp=True（仅 --web 本地调试）：在 host:port 上监听管理界面 + 接口（默认 127.0.0.1:18080）。
     """
     res = WebServers()
@@ -726,6 +736,21 @@ def start_servers(gw, log, host=None, port=None, bind_sockets=True, api_tcp=True
             "preview": True,
         }
 
+    if smtp_tcp:
+        smtp_listener = SmtpListener(gw, log)
+        res.smtp_listener = smtp_listener
+        smtp_listener.apply()
+    else:
+        # 本地预览（--web）不启动 SMTP 收信端口：明确标记，避免界面误报「启动失败」
+        gw.smtp_status = {
+            "running": False,
+            "enabled": False,
+            "bind": (gw.settings.get("SMTP_BIND", DEFAULT_SMTP_IN_BIND) or DEFAULT_SMTP_IN_BIND).strip(),
+            "port": int(gw.settings.int("SMTP_PORT", DEFAULT_SMTP_IN_PORT) or DEFAULT_SMTP_IN_PORT),
+            "error": "",
+            "preview": True,
+        }
+
     if bind_sockets:
         if _UnixServer is None:
             log("当前平台不支持 unix socket，跳过飞牛统一网关监听", "WARN")
@@ -748,18 +773,25 @@ def start_servers(gw, log, host=None, port=None, bind_sockets=True, api_tcp=True
                 except Exception as exc:  # noqa: BLE001
                     log(f"无法监听 unix socket {sp}: {exc}", "WARN")
 
-    if not res.tcp and not res.unix and (res.api_listener is None or gw.api_status.get("running") is False):
-        raise RuntimeError("没有任何可用的监听地址（飞牛统一网关 unix socket 创建失败）")
+    if not res.tcp:
+        api_ok = res.api_listener is not None and gw.api_status.get("running") is True
+        smtp_ok = res.smtp_listener is not None and gw.smtp_status.get("running") is True
+        if not res.unix and not api_ok and not smtp_ok:
+            raise RuntimeError("没有任何可用的监听地址（飞牛统一网关 unix socket 创建失败）")
 
     # 保存设置后，如果是 API 端口/开关变化，热重启独立 API 监听器
     original_save = gw.save_settings
 
     def _save_and_reload(payload):
         before = (gw.settings.bool("API_ENABLED", True), gw.settings.get("API_BIND", ""), gw.settings.get("API_PORT", ""))
+        smtp_before = (gw.settings.bool("SMTP_ENABLED", True), gw.settings.get("SMTP_BIND", ""), gw.settings.get("SMTP_PORT", ""))
         saved = original_save(payload)
         after = (saved.get("api_enabled"), saved.get("api_bind"), str(saved.get("api_port")))
         if before != after and res.api_listener is not None:
             res.api_listener.apply()
+        smtp_after = (saved.get("smtp_enabled"), saved.get("smtp_bind"), str(saved.get("smtp_port")))
+        if smtp_before != smtp_after and res.smtp_listener is not None:
+            res.smtp_listener.apply()
         return saved
 
     gw.save_settings = _save_and_reload  # type: ignore[assignment]
